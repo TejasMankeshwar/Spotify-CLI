@@ -134,7 +134,7 @@ function getSessionFilePath(): string {
       if (!fs.existsSync(fallbackDir)) {
         fs.mkdirSync(fallbackDir, { recursive: true });
       }
-    } catch {}
+    } catch { }
     return path.join(fallbackDir, 'session.json');
   }
 }
@@ -150,7 +150,7 @@ export function loadLastSession(): PlaybackSession | null {
         return inMemorySession;
       }
     }
-  } catch {}
+  } catch { }
   return inMemorySession;
 }
 
@@ -174,7 +174,7 @@ export function saveLastSession(update: Partial<PlaybackSession>): void {
     try {
       const filePath = getSessionFilePath();
       fs.writeFileSync(filePath, JSON.stringify(merged, null, 2), 'utf-8');
-    } catch {}
+    } catch { }
   }
 }
 

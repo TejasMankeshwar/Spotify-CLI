@@ -39,7 +39,7 @@ export function loadSavedAuth(): AuthTokens | null {
         return data;
       }
     }
-  } catch {}
+  } catch { }
   return null;
 }
 
@@ -47,14 +47,14 @@ export function saveAuthTokens(tokens: AuthTokens): void {
   const file = getAuthFilePath();
   try {
     fs.writeFileSync(file, JSON.stringify(tokens, null, 2), 'utf-8');
-  } catch {}
+  } catch { }
 }
 
 export function clearSavedAuth(): void {
   const file = getAuthFilePath();
   try {
     if (fs.existsSync(file)) fs.unlinkSync(file);
-  } catch {}
+  } catch { }
 }
 
 export function getEffectiveClientId(): string {
@@ -291,7 +291,7 @@ export async function startInteractiveOAuthLogin(): Promise<{
           // Start the librespot daemon with the new token
           try {
             startLibrespotDaemon({ accessToken: tokens.accessToken });
-          } catch {}
+          } catch { }
 
           if (!resolved) {
             resolved = true;
@@ -322,7 +322,7 @@ export async function startInteractiveOAuthLogin(): Promise<{
       process.stdout.write(`\n  If your browser does not open automatically, open this URL:\n  \x1b[38;2;29;185;84m${authUrl}\x1b[0m\n\n`);
       try {
         spawn('open', [authUrl], { stdio: 'ignore' });
-      } catch {}
+      } catch { }
     });
 
     // Timeout after 2 minutes

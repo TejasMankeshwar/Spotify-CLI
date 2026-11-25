@@ -244,6 +244,9 @@ tell application "Spotify"
       else
         set sound volume to curVol
       end if
+      if sound volume < curVol and curVol < 100 then
+        set sound volume to (curVol + 1)
+      end if
     else
       pause
     end if
@@ -265,7 +268,14 @@ tell application "Spotify"
         delay 0.01
       end repeat
       pause
-      set sound volume to curVol
+      if (curVol mod 20) is not 0 and curVol < 100 and curVol > 0 then
+        set sound volume to (curVol + 1)
+      else
+        set sound volume to curVol
+      end if
+      if sound volume < curVol and curVol < 100 then
+        set sound volume to (curVol + 1)
+      end if
     else
       set curVol to sound volume
       set sound volume to (round (curVol / 2))
@@ -274,7 +284,14 @@ tell application "Spotify"
         set sound volume to v
         delay 0.012
       end repeat
-      set sound volume to curVol
+      if (curVol mod 20) is not 0 and curVol < 100 and curVol > 0 then
+        set sound volume to (curVol + 1)
+      else
+        set sound volume to curVol
+      end if
+      if sound volume < curVol and curVol < 100 then
+        set sound volume to (curVol + 1)
+      end if
     end if
   on error
     playpause
