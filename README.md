@@ -26,7 +26,9 @@ Rather than hijacking your entire terminal with an outdated full-screen TUI (lik
 ## 🚀 Quick Start
 
 ### Prerequisites
+
 - macOS with [Spotify](https://www.spotify.com/) installed
+
 - Node.js v22+ (v24 recommended for native TypeScript execution)
 
 ### Installation
@@ -81,8 +83,8 @@ spotify
 | `/prev`, `/p` | Return to previous track |
 | `/now`, `/status` | Render detailed track card |
 | `/watch`, `/live` | Launch real-time dynamic player HUD |
-| `/vol [0-100|+10|-10|++|--|mute]` | Set or adjust volume (supports `++`, `--`, `up`, `mute`, `max`) |
-| `/seek <+sec|-sec|+mm:ss|mm:ss>` | Jump to timestamp or push forward/rewind (`+30`, `+1:30`, `02:00`) |
+| `/vol [0-100 \| +10 \| -10 \| ++ \| -- \| mute]` | Set or adjust volume (supports `++`, `--`, `up`, `mute`, `max`) |
+| `/seek <+sec \| -sec \| +mm:ss \| mm:ss>` | Jump to timestamp or push forward/rewind (`+30`, `+1:30`, `02:00`) |
 | `/shuffle` | Toggle shuffle mode on/off |
 | `/repeat` | Toggle repeat mode on/off |
 | `/lyrics [-d]` | Full timestamped lyrics by default, or live 4-line dynamic lyrics with `-d` |
@@ -98,6 +100,7 @@ spotify
 ## 🎧 Interactive Search & Audio Preview
 
 When you search for music (`search kabira` or `spotify search "Kabira"`):
+
 - **Current music keeps playing**: Your ongoing Spotify playback is not interrupted.
 - **Top suggestions list**: Navigate suggestions with `↑` / `↓` arrow keys.
 - **Hold Space to Preview**: Press and hold `Space` to stream a 30-second studio audio preview. Release `Space` to stop preview immediately!
@@ -145,6 +148,7 @@ spotify watch
 ## 🎨 Themes
 
 ### Spotify Theme (Default)
+
 Harmonizes with the title gradient: **Leaf Green** (`#4ade80`), **Bottle Green** borders (`#065f46`), soft pine muted tones (`#52796f`), and **Pure White** text & headings.
 
 ```text
@@ -160,6 +164,7 @@ Harmonizes with the title gradient: **Leaf Green** (`#4ade80`), **Bottle Green**
 ```
 
 ### Celestial Theme
+
 Electric Sky (`#38bdf8`), Celestial Blue spark (`✦`), Slate borders, and Emerald badges.
 
 ```bash
@@ -167,6 +172,7 @@ spotify --celestial status
 ```
 
 ### Amber Theme
+
 Terracotta / Amber (`#d97706`), Warm Coral (`#fb923c`), Stone borders, and minimal bullets (`●`).
 
 ```bash
@@ -174,6 +180,7 @@ spotify --amber status
 ```
 
 ### Cyber Theme
+
 Electric Cyan (`#06b6d4`), Neon Pink (`#ec4899`), Neon Purple accents, and diamond glyphs (`◆`).
 
 ```bash
@@ -195,4 +202,3 @@ npm test
 ## 📄 License
 
 MIT © [Tejas Mankeshwar](https://github.com/TejasMankeshwar)
-
