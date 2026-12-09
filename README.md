@@ -88,8 +88,8 @@ spotify
 | `/shuffle` | Toggle shuffle mode on/off |
 | `/repeat` | Toggle repeat mode on/off |
 | `/lyrics [-d]` | Full timestamped lyrics by default, or live 4-line dynamic lyrics with `-d` |
-| `/daemon [start\|stop]` | Manage background headless audio daemon (`librespot` 320k) |
-| `/engine` | Display active playback engine (Desktop app vs Headless daemon) |
+| `/daemon [start\|stop]` | Manage background standalone headless audio daemon (`ffplay`) |
+| `/engine [total\|pseudo]` | Display or switch between Total Headless (`total`) and Minimized App (`pseudo`) |
 | `/auth`, `/config` | 1-Click browser login for headless playback authorization |
 | `/theme [spotify\|celestial\|amber\|cyber]` | Switch active aesthetic theme |
 | `/clear` | Clear screen and redraw banner |

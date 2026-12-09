@@ -1,0 +1,570 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import { spawn, execFile, type ChildProcess } from 'node:child_process';
+import { promisify } from 'node:util';
+import {
+  getFfplayPath,
+  getStandaloneDir,
+  formatStandaloneTime,
+  resolveAudioStream,
+  toPerceptualGain,
+  acquireHandoffLock,
+  releaseHandoffLock,
+  type StandaloneTrackMeta,
+} from './standalone.ts';
+import {
+  getSpotifyWindowCount,
+  isSpotifyLaunchedMinimized,
+  getTrackInfo as getAppTrackInfo,
+  handoffToSpotifyApp,
+} from './applescript.ts';
+import { saveLastSession, loadConfig, saveConfig, getHeadlessMode } from '../config.ts';
+import type { PlayerState, TrackInfo } from './types.ts';
+
+const execFileAsync = promisify(execFile);
+
+const token = crypto.randomBytes(16).toString('hex');
+const daemonInfoFile = path.join(getStandaloneDir(), 'daemon.json');
+
+let ffplayChild: ChildProcess | null = null;
+let intentionalKill = false;
+let playerState: PlayerState = 'stopped';
+let currentTrack: StandaloneTrackMeta | null = null;
+let queue: StandaloneTrackMeta[] = [];
+let queueIndex = 0;
+let basePosMs = 0;
+let startedAtMs = 0;
+const cfgInit = loadConfig();
+let volume = typeof cfgInit.volume === 'number' ? Math.max(0, Math.min(100, cfgInit.volume)) : 75;
+let isShuffling = Boolean(cfgInit.isShuffling);
+let isRepeating = Boolean(cfgInit.isRepeating);
+
+function getCurrentPositionMs(): number {
+  if (!currentTrack) return 0;
+  let pos = basePosMs;
+  if (playerState === 'playing' && startedAtMs > 0) {
+    pos += Math.max(0, Date.now() - startedAtMs);
+  }
+  if (currentTrack.durationMs > 0 && pos > currentTrack.durationMs) {
+    pos = currentTrack.durationMs;
+  }
+  return Math.max(0, Math.floor(pos));
+}
+
+function buildTrackInfo(): TrackInfo | null {
+  if (!currentTrack) return null;
+  const durationMs = currentTrack.durationMs || 0;
+  const posMs = getCurrentPositionMs();
+  const positionSec = Math.floor(posMs / 1000);
+  const durationSec = Math.floor(durationMs / 1000);
+  const progressPercent = durationMs > 0 ? Math.min(100, (posMs / durationMs) * 100) : 0;
+
+  return {
+    id: currentTrack.id,
+    name: currentTrack.name,
+    artist: currentTrack.artist,
+    album: currentTrack.album,
+    durationMs,
+    durationFormatted: formatStandaloneTime(durationSec),
+    positionSec,
+    positionFormatted: formatStandaloneTime(positionSec),
+    progressPercent,
+    volume,
+    state: playerState,
+    isRepeating,
+    isShuffling,
+    spotifyUrl: currentTrack.spotifyUrl || currentTrack.id,
+    artworkUrl: currentTrack.artworkUrl,
+  };
+}
+
+function persistSession(): void {
+  if (!currentTrack) return;
+  saveLastSession({
+    trackUri: currentTrack.id,
+    trackName: currentTrack.name,
+    artist: currentTrack.artist,
+    album: currentTrack.album,
+    positionMs: getCurrentPositionMs(),
+    durationMs: currentTrack.durationMs,
+    source: 'standalone',
+    pendingAppSync: true,
+  });
+}
+
+function killFfplay(): void {
+  if (!ffplayChild) return;
+  intentionalKill = true;
+  const child = ffplayChild;
+  ffplayChild = null;
+  try {
+    if (playerState === 'paused') {
+      child.kill('SIGCONT');
+    }
+  } catch {}
+  try {
+    child.kill('SIGKILL');
+  } catch {}
+}
+
+async function startFfplayAt(positionMs: number): Promise<boolean> {
+  if (!currentTrack || !currentTrack.streamUrl) return false;
+  const ffplay = getFfplayPath();
+  if (!ffplay) return false;
+
+  killFfplay();
+  basePosMs = Math.max(0, positionMs);
+  const posSec = Math.floor(basePosMs / 1000);
+
+  const audioFilter = `loudnorm=I=-14:TP=-1.5:LRA=11,volume=${toPerceptualGain(volume)}`;
+  const args = [
+    '-nodisp',
+    '-autoexit',
+    '-loglevel',
+    'error',
+    '-af',
+    audioFilter,
+  ];
+  if (posSec > 0) {
+    args.push('-ss', posSec.toString());
+  }
+  args.push(currentTrack.streamUrl);
+
+  intentionalKill = false;
+  const child = spawn(ffplay, args, {
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  child.stderr?.on('data', (chunk) => {
+    const msg = chunk.toString().trim();
+    if (msg) console.error('[ffplay]', msg);
+  });
+  ffplayChild = child;
+  playerState = 'playing';
+  startedAtMs = Date.now();
+  persistSession();
+
+  // Pre-warm next track's stream URL in background for instant skipping
+  if (queue.length > 1) {
+    const nextIdx = (queueIndex + 1) % queue.length;
+    const nextItem = queue[nextIdx];
+    if (nextItem && !nextItem.streamUrl) {
+      resolveAudioStream(nextItem.name, nextItem.artist)
+        .then((res) => {
+          if (!('error' in res)) {
+            nextItem.streamUrl = res.streamUrl;
+            if (!nextItem.durationMs && res.durationMs) {
+              nextItem.durationMs = res.durationMs;
+            }
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  child.on('exit', async (code) => {
+    if (ffplayChild !== child) return;
+    ffplayChild = null;
+    if (intentionalKill) {
+      intentionalKill = false;
+      return;
+    }
+
+    // Track reached natural end
+    if (code === 0) {
+      if (isRepeating && currentTrack) {
+        await startFfplayAt(0);
+      } else if (queue.length > 1) {
+        await advanceQueue(1);
+      } else {
+        playerState = 'stopped';
+        basePosMs = 0;
+        startedAtMs = 0;
+        persistSession();
+      }
+    } else {
+      playerState = 'paused';
+      basePosMs = getCurrentPositionMs();
+      startedAtMs = 0;
+      persistSession();
+    }
+  });
+
+  return true;
+}
+
+async function advanceQueue(delta: number): Promise<boolean> {
+  if (queue.length === 0) return false;
+  if (isShuffling && queue.length > 1) {
+    let nextIdx = queueIndex;
+    for (let i = 0; i < 4 && nextIdx === queueIndex; i++) {
+      nextIdx = Math.floor(Math.random() * queue.length);
+    }
+    queueIndex = nextIdx;
+  } else {
+    queueIndex = (queueIndex + delta + queue.length) % queue.length;
+  }
+
+  const nextMeta = queue[queueIndex];
+  if (!nextMeta) return false;
+
+  if (!nextMeta.streamUrl) {
+    const resolved = await resolveAudioStream(nextMeta.name, nextMeta.artist);
+    if ('error' in resolved) return false;
+    nextMeta.streamUrl = resolved.streamUrl;
+    if (!nextMeta.durationMs && resolved.durationMs) {
+      nextMeta.durationMs = resolved.durationMs;
+    }
+  }
+
+  currentTrack = nextMeta;
+  return startFfplayAt(0);
+}
+
+function readJsonBody(req: http.IncomingMessage): Promise<any> {
+  return new Promise((resolve) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk;
+    });
+    req.on('end', () => {
+      try {
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        resolve({});
+      }
+    });
+  });
+}
+
+function sendJson(res: http.ServerResponse, status: number, payload: any): void {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(payload));
+}
+
+const server = http.createServer(async (req, res) => {
+  if (req.headers['x-daemon-token'] !== token) {
+    return sendJson(res, 403, { error: 'Forbidden' });
+  }
+
+  const url = req.url || '/';
+
+  if (req.method === 'GET' && url === '/state') {
+    return sendJson(res, 200, {
+      running: true,
+      track: buildTrackInfo(),
+      queueLength: queue.length,
+      queueIndex,
+    });
+  }
+
+  if (req.method === 'POST' && url === '/play') {
+    const body = await readJsonBody(req);
+    const meta: StandaloneTrackMeta | undefined = body.track;
+    if (!meta || !meta.streamUrl) {
+      return sendJson(res, 400, { success: false, error: 'Missing track or streamUrl' });
+    }
+    currentTrack = meta;
+    if (Array.isArray(body.queue) && body.queue.length > 0) {
+      queue = body.queue;
+      const idx = queue.findIndex((item) => item.id === meta.id || (item.name === meta.name && item.artist === meta.artist));
+      queueIndex = typeof body.queueIndex === 'number' ? body.queueIndex : Math.max(0, idx);
+    } else {
+      queue = [meta];
+      queueIndex = 0;
+    }
+    if (typeof body.volume === 'number') {
+      volume = Math.max(0, Math.min(100, Math.round(body.volume)));
+    } else {
+      const latestCfg = loadConfig();
+      if (typeof latestCfg.volume === 'number') {
+        volume = Math.max(0, Math.min(100, Math.round(latestCfg.volume)));
+      }
+    }
+    const ok = await startFfplayAt(body.positionMs || 0);
+    return sendJson(res, ok ? 200 : 500, { success: ok, track: buildTrackInfo() });
+  }
+
+  if (req.method === 'POST' && url === '/pause') {
+    if (playerState === 'playing') {
+      basePosMs = getCurrentPositionMs();
+      startedAtMs = 0;
+      playerState = 'paused';
+      if (ffplayChild) {
+        try {
+          ffplayChild.kill('SIGSTOP');
+        } catch {}
+      }
+      persistSession();
+    }
+    return sendJson(res, 200, { success: true, track: buildTrackInfo() });
+  }
+
+  const resumeCurrentTrack = async (requestedVolume?: unknown): Promise<boolean> => {
+    const nextVol =
+      typeof requestedVolume === 'number'
+        ? Math.max(0, Math.min(100, Math.round(requestedVolume)))
+        : (() => {
+            const latestCfg = loadConfig();
+            return typeof latestCfg.volume === 'number' && !latestCfg.volumeDirtyForApp
+              ? Math.max(0, Math.min(100, Math.round(latestCfg.volume)))
+              : volume;
+          })();
+    const volumeChanged = nextVol !== volume;
+    volume = nextVol;
+
+    if (ffplayChild && playerState === 'paused' && !volumeChanged) {
+      try {
+        ffplayChild.kill('SIGCONT');
+        playerState = 'playing';
+        startedAtMs = Date.now();
+        persistSession();
+        return true;
+      } catch {}
+    }
+    return startFfplayAt(basePosMs);
+  };
+
+  if (req.method === 'POST' && url === '/resume') {
+    const body = await readJsonBody(req);
+    if (playerState === 'playing') {
+      return sendJson(res, 200, { success: true, track: buildTrackInfo() });
+    }
+    if (currentTrack) {
+      const ok = await resumeCurrentTrack(body.volume);
+      return sendJson(res, ok ? 200 : 500, { success: ok, track: buildTrackInfo() });
+    }
+    return sendJson(res, 404, { success: false, error: 'No active track' });
+  }
+
+  if (req.method === 'POST' && url === '/toggle') {
+    if (playerState === 'playing') {
+      basePosMs = getCurrentPositionMs();
+      startedAtMs = 0;
+      playerState = 'paused';
+      if (ffplayChild) {
+        try {
+          ffplayChild.kill('SIGSTOP');
+        } catch {}
+      }
+      persistSession();
+      return sendJson(res, 200, { success: true, track: buildTrackInfo() });
+    }
+    if (currentTrack) {
+      const ok = await resumeCurrentTrack();
+      return sendJson(res, ok ? 200 : 500, { success: ok, track: buildTrackInfo() });
+    }
+    return sendJson(res, 404, { success: false });
+  }
+
+  if (req.method === 'POST' && url === '/seek') {
+    const body = await readJsonBody(req);
+    const targetSec = Math.max(0, Number(body.positionSec) || 0);
+    const targetMs = targetSec * 1000;
+    const clampedMs =
+      currentTrack && currentTrack.durationMs > 0
+        ? Math.min(currentTrack.durationMs, targetMs)
+        : targetMs;
+
+    if (playerState === 'playing') {
+      await startFfplayAt(clampedMs);
+    } else {
+      killFfplay();
+      basePosMs = clampedMs;
+      startedAtMs = 0;
+      persistSession();
+    }
+    return sendJson(res, 200, { success: true, track: buildTrackInfo() });
+  }
+
+  if (req.method === 'POST' && url === '/volume') {
+    const body = await readJsonBody(req);
+    const newVol = Math.max(0, Math.min(100, Math.round(Number(body.volume) || 0)));
+    volume = newVol;
+    saveConfig({ volume: newVol, volumeDirtyForApp: true });
+    if (playerState === 'playing' && currentTrack) {
+      const curPos = getCurrentPositionMs();
+      await startFfplayAt(curPos);
+    }
+    return sendJson(res, 200, { success: true, volume, track: buildTrackInfo() });
+  }
+
+  if (req.method === 'POST' && url === '/update-meta') {
+    const body = await readJsonBody(req);
+    if (currentTrack && body.id) {
+      currentTrack.id = body.id;
+      if (body.spotifyUrl) currentTrack.spotifyUrl = body.spotifyUrl;
+      persistSession();
+    }
+    return sendJson(res, 200, { success: true });
+  }
+
+  if (req.method === 'POST' && url === '/next') {
+    const ok = await advanceQueue(1);
+    return sendJson(res, ok ? 200 : 400, { success: ok, track: buildTrackInfo() });
+  }
+
+  if (req.method === 'POST' && url === '/previous') {
+    if (getCurrentPositionMs() > 3500 && currentTrack) {
+      const ok = await startFfplayAt(0);
+      return sendJson(res, ok ? 200 : 400, { success: ok, track: buildTrackInfo() });
+    }
+    const ok = await advanceQueue(-1);
+    return sendJson(res, ok ? 200 : 400, { success: ok, track: buildTrackInfo() });
+  }
+
+  if (req.method === 'POST' && url === '/shuffle') {
+    const body = await readJsonBody(req);
+    isShuffling = body.enabled !== undefined ? Boolean(body.enabled) : !isShuffling;
+    saveConfig({ isShuffling, settingsDirtyForApp: true });
+    return sendJson(res, 200, { success: true, isShuffling });
+  }
+
+  if (req.method === 'POST' && url === '/repeat') {
+    const body = await readJsonBody(req);
+    isRepeating = body.enabled !== undefined ? Boolean(body.enabled) : !isRepeating;
+    saveConfig({ isRepeating, settingsDirtyForApp: true });
+    return sendJson(res, 200, { success: true, isRepeating });
+  }
+
+  if (req.method === 'POST' && url === '/stop') {
+    watcherStopped = true;
+    if (watcherTimer) {
+      clearTimeout(watcherTimer);
+      watcherTimer = null;
+    }
+    persistSession();
+    killFfplay();
+    try {
+      if (fs.existsSync(daemonInfoFile)) fs.unlinkSync(daemonInfoFile);
+    } catch {}
+    sendJson(res, 200, { success: true });
+    setTimeout(() => process.exit(0), 50);
+    return;
+  }
+
+  return sendJson(res, 404, { error: 'Not found' });
+});
+
+let watcherStopped = false;
+let watcherTimer: NodeJS.Timeout | null = null;
+let isHandingOff = false;
+let watcherTick = 0;
+
+async function checkSpotifyAndHandoff(): Promise<void> {
+  if (watcherStopped || isHandingOff) return;
+  try {
+    await execFileAsync('pgrep', ['-x', 'Spotify'], { timeout: 1000 });
+  } catch {
+    return; // Spotify.app is closed
+  }
+
+  try {
+    const winCount = await getSpotifyWindowCount();
+    const launchedMinimized = await isSpotifyLaunchedMinimized();
+    const appTrack = await getAppTrackInfo({ skipSessionSave: true });
+    const appIsPlaying = appTrack?.state === 'playing';
+    const shouldHandoff =
+      getHeadlessMode() === 'total' || !launchedMinimized || winCount > 0 || appIsPlaying;
+
+    if (!shouldHandoff) {
+      return;
+    }
+
+    if (!acquireHandoffLock()) {
+      // Another caller (e.g. CLI command) is already handing off; silence ffplay and let it finish
+      killFfplay();
+      return;
+    }
+
+    isHandingOff = true;
+    watcherStopped = true;
+    if (watcherTimer) {
+      clearTimeout(watcherTimer);
+      watcherTimer = null;
+    }
+
+    const wasPlaying = playerState === 'playing';
+    const handoffTrack = currentTrack ? { ...currentTrack } : null;
+    const handoffPosSec = Math.floor(getCurrentPositionMs() / 1000);
+    const cfg = loadConfig();
+
+    // Immediately silence ffplay so two tracks cannot play together
+    killFfplay();
+
+    try {
+      await handoffToSpotifyApp({
+        trackUri: handoffTrack?.id,
+        trackName: handoffTrack?.name,
+        artist: handoffTrack?.artist,
+        album: handoffTrack?.album,
+        durationMs: handoffTrack?.durationMs,
+        positionSec: handoffPosSec,
+        shouldPlay: wasPlaying && Boolean(handoffTrack),
+        volume,
+        volumeDirty: Boolean(cfg.volumeDirtyForApp),
+        isShuffling,
+        isRepeating,
+        settingsDirty: Boolean(cfg.settingsDirtyForApp),
+      });
+    } finally {
+      releaseHandoffLock();
+    }
+
+    cleanup(true);
+    process.exit(0);
+  } catch (err: any) {
+    console.error('[spotifyAppWatcher]', err?.message || err);
+    isHandingOff = false;
+  }
+}
+
+function scheduleWatcher() {
+  if (watcherStopped) return;
+  watcherTimer = setTimeout(async () => {
+    watcherTick++;
+    if (watcherTick % 2 === 0 && playerState === 'playing' && !isHandingOff) {
+      persistSession();
+    }
+    await checkSpotifyAndHandoff();
+    scheduleWatcher();
+  }, 500);
+  watcherTimer.unref();
+}
+scheduleWatcher();
+
+function cleanup(skipSessionPersist = false) {
+  watcherStopped = true;
+  if (watcherTimer) {
+    clearTimeout(watcherTimer);
+    watcherTimer = null;
+  }
+  if (!skipSessionPersist) {
+    persistSession();
+  }
+  killFfplay();
+  try {
+    if (fs.existsSync(daemonInfoFile)) fs.unlinkSync(daemonInfoFile);
+  } catch {}
+}
+
+process.on('SIGTERM', () => {
+  cleanup();
+  process.exit(0);
+});
+process.on('SIGINT', () => {
+  cleanup();
+  process.exit(0);
+});
+
+server.listen(0, '127.0.0.1', () => {
+  const addr = server.address();
+  if (addr && typeof addr === 'object') {
+    fs.writeFileSync(
+      daemonInfoFile,
+      JSON.stringify({ pid: process.pid, port: addr.port, token }),
+      'utf8'
+    );
+  }
+});

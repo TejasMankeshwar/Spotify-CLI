@@ -2,7 +2,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { TrackInfo, PlayerState } from './types.ts';
 import { searchTracks, resolveSpotifyUri } from './search.ts';
-import { saveLastSession, loadLastSession } from '../config.ts';
+import { saveLastSession, loadLastSession, loadConfig, saveConfig } from '../config.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -32,16 +32,8 @@ export async function isSpotifyRunning(): Promise<boolean> {
   }
 
   try {
-    const res = await runAppleScript(`
-tell application "System Events"
-  set isRunning to (exists (processes where name is "Spotify"))
-  if isRunning then return "true"
-end tell
-try
-  if application "Spotify" is running then return "true"
-end try
-return "false"`);
-    lastRunningResult = res.toLowerCase().includes('true');
+    await execFileAsync('pgrep', ['-x', 'Spotify'], { timeout: 1500 });
+    lastRunningResult = true;
   } catch {
     lastRunningResult = false;
   }
@@ -49,11 +41,27 @@ return "false"`);
   return lastRunningResult;
 }
 
+export async function isSpotifyLaunchedMinimized(): Promise<boolean> {
+  try {
+    const { stdout: pidOut } = await execFileAsync('pgrep', ['-x', 'Spotify'], { timeout: 1000 });
+    const pid = pidOut.trim().split('\n')[0]?.trim();
+    if (!pid) return false;
+    const { stdout: cmdOut } = await execFileAsync('ps', ['-o', 'command=', '-p', pid], { timeout: 1000 });
+    return cmdOut.includes('--minimized');
+  } catch {
+    return false;
+  }
+}
+
 export async function dismissSpotifyWindow(): Promise<void> {
+  if (!(await isSpotifyRunning())) return;
   try {
     await runAppleScript(`
 tell application "System Events"
   tell process "Spotify"
+    try
+      set visible to false
+    end try
     try
       click button 1 of window 1
     end try
@@ -62,7 +70,22 @@ end tell`);
   } catch {}
 }
 
+export async function dismissSpotifyWindowLoop(maxWaitMs = 2400): Promise<void> {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    await dismissSpotifyWindow();
+    const wins = await getSpotifyWindowCount();
+    if (wins === 0) {
+      await new Promise((r) => setTimeout(r, 250));
+      if ((await getSpotifyWindowCount()) === 0) return;
+    } else {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  }
+}
+
 export async function getSpotifyWindowCount(): Promise<number> {
+  if (!(await isSpotifyRunning())) return 0;
   try {
     const res = await runAppleScript(`
 tell application "System Events"
@@ -86,7 +109,7 @@ export async function launchSpotify(hidden = true): Promise<void> {
         await runAppleScript('tell application "Spotify" to launch');
       }
       await new Promise((r) => setTimeout(r, 450));
-      await dismissSpotifyWindow();
+      await dismissSpotifyWindowLoop(2400);
     } else {
       await runAppleScript('tell application "Spotify" to activate');
     }
@@ -100,14 +123,13 @@ export function formatTime(seconds: number): string {
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
 }
 
-export async function getTrackInfo(): Promise<TrackInfo | null> {
-  // Single atomic AppleScript query with zero separate running-check overhead
-  const script = `
-tell application "System Events"
-  set isRunning to (exists (processes where name is "Spotify"))
-  if not isRunning then return "NOT_RUNNING"
-end tell
+export async function getTrackInfo(options?: { skipSessionSave?: boolean }): Promise<TrackInfo | null> {
+  if (!(await isSpotifyRunning())) {
+    return null;
+  }
 
+  // Query Spotify directly (no System Events permission needed)
+  const script = `
 tell application "Spotify"
   try
     set tName to name of current track
@@ -170,16 +192,31 @@ end tell
       spotifyUrl,
     };
 
-    if (id && (state === 'playing' || state === 'paused')) {
-      const trackUri = id.startsWith('spotify:') ? id : `spotify:track:${id}`;
-      saveLastSession({
-        trackUri,
-        trackName: name,
-        artist,
-        album,
-        positionMs: positionSec * 1000,
-        durationMs,
-      });
+    if (!options?.skipSessionSave && id && (state === 'playing' || state === 'paused')) {
+      const existing = loadLastSession();
+      // Never clobber unhanded-off CLI state with Spotify's stale paused track on cold launch
+      const shouldPreservePendingCliState = Boolean(existing?.pendingAppSync && state !== 'playing');
+      if (!shouldPreservePendingCliState) {
+        const trackUri = id.startsWith('spotify:') ? id : `spotify:track:${id}`;
+        saveLastSession({
+          trackUri,
+          trackName: name,
+          artist,
+          album,
+          positionMs: positionSec * 1000,
+          durationMs,
+          source: 'applescript',
+          pendingAppSync: false,
+        });
+      }
+      const cfg = loadConfig();
+      if (!cfg.volumeDirtyForApp) {
+        saveConfig({
+          volume,
+          isShuffling,
+          isRepeating,
+        });
+      }
     }
 
     return trackInfo;
@@ -201,10 +238,12 @@ tell application "Spotify"
     if curVol < 20 then
       set sound volume to 75
     end if
-    «event spfyPlay»
-  on error
     try
       play
+    on error
+      try
+        «event spfyPlay»
+      end try
     end try
   end try
 end tell`;
@@ -225,6 +264,8 @@ export async function pause(): Promise<void> {
         album: cur.album,
         positionMs: cur.positionSec * 1000,
         durationMs: cur.durationMs,
+        source: 'applescript',
+        pendingAppSync: false,
       });
     }
   } catch {}
@@ -427,7 +468,9 @@ tell application "Spotify"
   return sound volume
 end tell`;
     const res = await runAppleScript(script);
-    return parseInt(res, 10) || clamped;
+    const actual = parseInt(res, 10) || clamped;
+    saveConfig({ volume: actual, volumeDirtyForApp: false });
+    return actual;
   }).catch(() => clamped);
   return volumeQueue;
 }
@@ -458,7 +501,9 @@ tell application "Spotify"
   return sound volume
 end tell`;
     const res = await runAppleScript(script);
-    return parseInt(res, 10) || 0;
+    const actual = parseInt(res, 10) || 0;
+    saveConfig({ volume: actual, volumeDirtyForApp: false });
+    return actual;
   }).catch(() => 0);
   return volumeQueue;
 }
@@ -683,7 +728,147 @@ end tell${bgSnippet}`;
     await runAppleScript(script);
   } catch {}
   if (inBackground) {
-    await dismissSpotifyWindow();
+    await dismissSpotifyWindowLoop(1500);
+  }
+}
+
+export interface AppHandoffState {
+  trackUri?: string;
+  contextUri?: string;
+  trackName?: string;
+  artist?: string;
+  album?: string;
+  durationMs?: number;
+  positionSec: number;
+  shouldPlay: boolean;
+  volume?: number;
+  volumeDirty?: boolean;
+  isShuffling?: boolean;
+  isRepeating?: boolean;
+  settingsDirty?: boolean;
+}
+
+function normalizeSpotifyTrackId(uriOrId?: string): string {
+  if (!uriOrId) return '';
+  const match = uriOrId.match(/(?:spotify:track:|open\.spotify\.com\/track\/)([a-zA-Z0-9]+)/);
+  return match ? match[1] : uriOrId;
+}
+
+export async function waitForSpotifyAppleScriptReady(maxWaitMs = 6000): Promise<boolean> {
+  const startedAt = Date.now();
+  const deadline = startedAt + maxWaitMs;
+  while (Date.now() < deadline) {
+    try {
+      // Wait for Spotify's playback state AND saved track/position to finish hydrating
+      const hydrated = await runAppleScript(
+        'tell application "Spotify" to return (player state as string) & "|" & (player position as integer)'
+      );
+      if (hydrated) return true;
+    } catch {
+      if (Date.now() - startedAt > 2500) {
+        try {
+          const state = await runAppleScript('tell application "Spotify" to return player state as string');
+          if (state === 'stopped') return true;
+        } catch {}
+      }
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return false;
+}
+
+/**
+ * Synchronizes CLI playback state (volume, shuffle/repeat, active track, and position)
+ * into Spotify Desktop App once its AppleScript interface is ready.
+ */
+export async function handoffToSpotifyApp(state: AppHandoffState): Promise<void> {
+  await waitForSpotifyAppleScriptReady(6000);
+
+  const freshAppTrack = await getTrackInfo({ skipSessionSave: true });
+  const freshAppPlaying = freshAppTrack?.state === 'playing';
+
+  if (state.volumeDirty && typeof state.volume === 'number') {
+    await setVolume(state.volume).catch(() => {});
+    saveConfig({ volume: state.volume, volumeDirtyForApp: false });
+  } else if (freshAppTrack && typeof freshAppTrack.volume === 'number') {
+    saveConfig({ volume: freshAppTrack.volume, volumeDirtyForApp: false });
+  }
+
+  if (state.settingsDirty) {
+    if (state.isShuffling !== undefined) await setShuffle(state.isShuffling).catch(() => {});
+    if (state.isRepeating !== undefined) await setRepeat(state.isRepeating).catch(() => {});
+    saveConfig({
+      ...(state.isShuffling !== undefined ? { isShuffling: state.isShuffling } : {}),
+      ...(state.isRepeating !== undefined ? { isRepeating: state.isRepeating } : {}),
+      settingsDirtyForApp: false,
+    });
+  }
+
+  let targetUri = state.trackUri && state.trackUri.startsWith('spotify:track:') ? state.trackUri : '';
+  if (!targetUri && state.trackName) {
+    targetUri = (await resolveSpotifyUri(state.trackName, state.artist || '').catch(() => null)) || '';
+  }
+
+  if (!freshAppPlaying && targetUri) {
+    const posSec = Math.max(0, Math.round(state.positionSec));
+    const targetId = normalizeSpotifyTrackId(targetUri);
+    const handoffStartMs = Date.now();
+
+    await playInContext(targetUri, state.contextUri, posSec, false);
+
+    if (state.shouldPlay) {
+      let stableHits = 0;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        await new Promise((r) => setTimeout(r, 400));
+        const verifyTrack = await getTrackInfo({ skipSessionSave: true });
+        const expectedPos = posSec + Math.floor((Date.now() - handoffStartMs) / 1000);
+        const sameTrack = Boolean(verifyTrack && normalizeSpotifyTrackId(verifyTrack.id) === targetId);
+
+        if (!sameTrack) {
+          stableHits = 0;
+          await playInContext(targetUri, state.contextUri, expectedPos, false);
+          continue;
+        }
+        if (verifyTrack!.state !== 'playing') {
+          stableHits = 0;
+          await play().catch(() => {});
+          continue;
+        }
+        if (posSec > 1 && Math.abs(verifyTrack!.positionSec - expectedPos) > 3) {
+          stableHits = 0;
+          await seek(expectedPos).catch(() => {});
+          continue;
+        }
+        stableHits++;
+        if (stableHits >= 2) break;
+      }
+    } else {
+      await new Promise((r) => setTimeout(r, 450));
+      if (posSec > 1) {
+        const verifyTrack = await getTrackInfo({ skipSessionSave: true });
+        if (!verifyTrack || Math.abs(verifyTrack.positionSec - posSec) > 3) {
+          await seek(posSec).catch(() => {});
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      }
+      await runAppleScript('tell application "Spotify" to pause').catch(() => {});
+    }
+  }
+
+  if (targetUri) {
+    saveLastSession({
+      trackUri: targetUri,
+      ...(state.trackName ? { trackName: state.trackName } : {}),
+      ...(state.artist !== undefined ? { artist: state.artist } : {}),
+      ...(state.album !== undefined ? { album: state.album } : {}),
+      ...(state.durationMs !== undefined ? { durationMs: state.durationMs } : {}),
+      ...(state.contextUri !== undefined ? { contextUri: state.contextUri } : {}),
+      positionMs: Math.max(0, Math.round(state.positionSec)) * 1000,
+      source: 'applescript',
+      pendingAppSync: false,
+    });
+  } else {
+    saveLastSession({ source: 'applescript', pendingAppSync: false });
   }
 }
 
@@ -722,7 +907,7 @@ end tell${bgSnippet}`;
     await runAppleScript(script);
   } catch {}
   if (inBackground) {
-    await dismissSpotifyWindow();
+    await dismissSpotifyWindowLoop(1500);
   }
 }
 
@@ -732,12 +917,12 @@ export interface PlaySearchResult {
   hasDirectUri: boolean;
 }
 
-export async function playSearch(query: string): Promise<PlaySearchResult> {
+export async function playSearch(query: string, inBackground = true): Promise<PlaySearchResult> {
   const cleanQuery = query.trim();
 
   // If input is already a Spotify URI or link
   if (cleanQuery.startsWith('spotify:')) {
-    await playUri(cleanQuery, true);
+    await playUri(cleanQuery, inBackground);
     return {
       success: true,
       trackName: cleanQuery,
@@ -747,7 +932,7 @@ export async function playSearch(query: string): Promise<PlaySearchResult> {
   const linkMatch = cleanQuery.match(/open\.spotify\.com\/track\/([a-zA-Z0-9]+)/);
   if (linkMatch) {
     const uri = `spotify:track:${linkMatch[1]}`;
-    await playUri(uri, true);
+    await playUri(uri, inBackground);
     return {
       success: true,
       trackName: uri,
@@ -765,7 +950,7 @@ export async function playSearch(query: string): Promise<PlaySearchResult> {
           targetUri = (await resolveSpotifyUri(item.name, item.artist, item.isrc)) || '';
         }
         if (targetUri) {
-          await playUri(targetUri, true);
+          await playUri(targetUri, inBackground);
           return {
             success: true,
             trackName: `${item.name} by ${item.artist}`,
@@ -780,7 +965,7 @@ export async function playSearch(query: string): Promise<PlaySearchResult> {
   try {
     const directUri = await resolveSpotifyUri(cleanQuery);
     if (directUri) {
-      await playUri(directUri, true);
+      await playUri(directUri, inBackground);
       return {
         success: true,
         trackName: cleanQuery,

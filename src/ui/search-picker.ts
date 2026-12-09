@@ -111,6 +111,11 @@ export async function runSearchPicker(query: string): Promise<SearchResultItem |
 
     const isAppRunning = await isSpotifyRunning();
     if (!isAppRunning) {
+      if (sessionOriginalTrack?.wasPlaying) {
+        try {
+          await play();
+        } catch {}
+      }
       isRestoring = false;
       draw();
       return;

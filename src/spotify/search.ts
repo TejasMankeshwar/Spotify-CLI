@@ -387,7 +387,11 @@ export async function resolveSpotifyUri(title: string, artist = '', isrc?: strin
   return null;
 }
 
-export async function searchTracks(query: string, limit = 8): Promise<SearchResultItem[]> {
+export async function searchTracks(
+  query: string,
+  limit = 8,
+  options?: { skipUriResolution?: boolean }
+): Promise<SearchResultItem[]> {
   // 1. Try official Spotify Web API if client credentials exist
   const spotifyResults = await searchSpotifyApi(query, limit);
   if (spotifyResults.length > 0) {
@@ -433,8 +437,8 @@ export async function searchTracks(query: string, limit = 8): Promise<SearchResu
     }
   }
 
-  // Eagerly resolve the top result's URI if not cached
-  if (!results[0].uri) {
+  // Eagerly resolve the top result's URI if not cached (skipped in standalone mode for 0ms search)
+  if (!options?.skipUriResolution && !results[0].uri) {
     try {
       const resolved = await resolveSpotifyUri(results[0].name, results[0].artist, results[0].isrc);
       if (resolved) {
@@ -444,16 +448,18 @@ export async function searchTracks(query: string, limit = 8): Promise<SearchResu
   }
 
   // Asynchronously resolve remaining results in background
-  (async () => {
-    for (let i = 1; i < results.length; i++) {
-      if (!results[i].uri) {
-        try {
-          const res = await resolveSpotifyUri(results[i].name, results[i].artist, results[i].isrc);
-          if (res) results[i].uri = res;
-        } catch {}
+  if (!options?.skipUriResolution) {
+    (async () => {
+      for (let i = 1; i < results.length; i++) {
+        if (!results[i].uri) {
+          try {
+            const res = await resolveSpotifyUri(results[i].name, results[i].artist, results[i].isrc);
+            if (res) results[i].uri = res;
+          } catch {}
+        }
       }
-    }
-  })().catch(() => {});
+    })().catch(() => {});
+  }
 
   return results;
 }

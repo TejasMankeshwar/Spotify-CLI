@@ -13,11 +13,24 @@ import {
   startLibrespotOAuth,
 } from './daemon.ts';
 import { getValidUserToken, startInteractiveOAuthLogin, loadSavedAuth, clearSavedAuth } from './oauth.ts';
-import { resolveSpotifyUri } from './search.ts';
-import { loadLastSession, saveLastSession } from '../config.ts';
+import { resolveSpotifyUri, searchTracks, getSpotifyApiToken } from './search.ts';
+import * as standalone from './standalone.ts';
+import type { StandaloneTrackMeta } from './standalone.ts';
+import { loadLastSession, saveLastSession, getHeadlessMode, loadConfig, saveConfig, type HeadlessMode } from '../config.ts';
 import type { TrackInfo } from './types.ts';
 
 export type PlaybackEngine = 'applescript' | 'headless';
+
+export { getHeadlessMode };
+
+export async function setHeadlessMode(mode: HeadlessMode): Promise<HeadlessMode> {
+  saveConfig({ headlessMode: mode });
+  if (mode === 'pseudo') {
+    // Stop standalone ffplay daemon so Spotify minimized mode takes over cleanly
+    await standalone.stopStandaloneDaemon();
+  }
+  return mode;
+}
 
 export interface PlayResult {
   success: boolean;
@@ -33,77 +46,229 @@ export async function isSpotifyAppRunning(): Promise<boolean> {
 export const isSpotifyRunning = isSpotifyAppRunning;
 
 /**
- * Checks whether playback is authenticated and ready to stream.
- * Requires valid Web API OAuth tokens or native runtime.
+ * Checks whether headless playback is ready to stream without an interactive Spotify window.
  */
 export function isHeadlessReady(): boolean {
-  // 1. Check for saved user OAuth tokens (Web API)
+  if (getHeadlessMode() === 'total') {
+    if (standalone.isStandaloneSupported()) return true;
+  } else if (process.platform === 'darwin') {
+    return true;
+  }
+
+  if (standalone.isStandaloneSupported()) return true;
+
   const auth = loadSavedAuth();
   if (auth && (auth.accessToken || auth.refreshToken)) return true;
 
-  // 2. On macOS, native runtime is always ready
-  if (process.platform === 'darwin') return true;
-
-  // 3. Otherwise check librespot credentials
   const cacheDir = getLibrespotCacheDir();
   const credsFile = path.join(cacheDir, 'system', 'credentials.json');
   return fs.existsSync(credsFile);
 }
 
+async function syncIfSpotifyAppOpen(handoff = true): Promise<boolean> {
+  if (standalone.isHandoffInProgress()) {
+    if (!handoff) return false;
+    await standalone.waitForHandoffCompletion(4500);
+  }
+
+  const isRunning = await applescript.isSpotifyRunning();
+  if (!isRunning) return false;
+
+  const winCount = await applescript.getSpotifyWindowCount();
+  const launchedMinimized = await applescript.isSpotifyLaunchedMinimized();
+  const appTrack = await applescript.getTrackInfo({ skipSessionSave: true });
+  const appIsPlaying = appTrack?.state === 'playing';
+  const standaloneActive = await standalone.isStandaloneActive();
+
+  // Prioritize the open Spotify Desktop App whenever:
+  // 1) An interactive Spotify window is open (winCount > 0 or not launched --minimized), OR
+  // 2) Spotify.app is actively playing audio, OR
+  // 3) User is in pseudo mode and standalone isn't actively playing
+  const shouldUseApp =
+    winCount > 0 || !launchedMinimized || appIsPlaying || (getHeadlessMode() === 'pseudo' && !standaloneActive);
+
+  if (!shouldUseApp) {
+    return false;
+  }
+
+  const cfg = loadConfig();
+  const session = loadLastSession();
+  const standaloneRunning = standalone.isStandaloneRunning();
+  const needsSessionHandoff = Boolean(session?.pendingAppSync && !appIsPlaying);
+
+  if (standaloneRunning || needsSessionHandoff) {
+    if (!standalone.acquireHandoffLock()) {
+      if (!handoff) return false;
+      await standalone.waitForHandoffCompletion(4500);
+      return true;
+    }
+
+    try {
+      const st = standaloneRunning ? await standalone.standaloneGetState() : null;
+      if (standaloneRunning) {
+        await standalone.stopStandaloneDaemon();
+      }
+
+      const activeCliTrack = st || (needsSessionHandoff && session
+        ? {
+            id: session.trackUri,
+            name: session.trackName,
+            artist: session.artist,
+            album: session.album,
+            durationMs: session.durationMs,
+            positionSec: Math.floor((session.positionMs || 0) / 1000),
+            state: 'paused' as const,
+            volume: cfg.volume ?? 75,
+            isShuffling: Boolean(cfg.isShuffling),
+            isRepeating: Boolean(cfg.isRepeating),
+          }
+        : null);
+
+      const shouldHandOffTrack = Boolean(activeCliTrack && !appIsPlaying);
+
+      await applescript.handoffToSpotifyApp({
+        ...(shouldHandOffTrack && activeCliTrack
+          ? {
+              trackUri: activeCliTrack.id,
+              contextUri: st ? undefined : session?.contextUri,
+              trackName: activeCliTrack.name,
+              artist: activeCliTrack.artist,
+              album: activeCliTrack.album,
+              durationMs: activeCliTrack.durationMs,
+              positionSec: activeCliTrack.positionSec,
+              shouldPlay: Boolean(st && st.state === 'playing'),
+            }
+          : {
+              positionSec: 0,
+              shouldPlay: false,
+            }),
+        volume: cfg.volume,
+        volumeDirty: Boolean(cfg.volumeDirtyForApp),
+        isShuffling: cfg.isShuffling,
+        isRepeating: cfg.isRepeating,
+        settingsDirty: Boolean(cfg.settingsDirtyForApp),
+      });
+    } finally {
+      standalone.releaseHandoffLock();
+    }
+    return true;
+  }
+
+  if (cfg.volumeDirtyForApp && typeof cfg.volume === 'number') {
+    await applescript.setVolume(cfg.volume);
+    saveConfig({ volumeDirtyForApp: false });
+  }
+  if (cfg.settingsDirtyForApp) {
+    if (cfg.isShuffling !== undefined) await applescript.setShuffle(cfg.isShuffling).catch(() => {});
+    if (cfg.isRepeating !== undefined) await applescript.setRepeat(cfg.isRepeating).catch(() => {});
+    saveConfig({ settingsDirtyForApp: false });
+  }
+
+  return true;
+}
+
 /**
  * Determines the active playback engine.
- * - If Spotify desktop app is running: uses 'applescript' (instant local control).
- * - If Spotify desktop app is closed: uses 'headless' (librespot or Web API daemon).
+ * - Whenever Spotify Desktop App is open (>0 windows) or playing, synchronizes with it ('applescript').
+ * - Otherwise uses 'headless' ('total' standalone ffplay or 'pseudo' minimized Spotify).
  */
 export async function getActivePlaybackEngine(): Promise<PlaybackEngine> {
-  const isRunning = await applescript.isSpotifyRunning();
-  if (isRunning) {
+  if (await syncIfSpotifyAppOpen(true)) {
     return 'applescript';
   }
   return 'headless';
 }
 
 export async function ensureHeadlessDaemonReady(): Promise<{ ready: boolean; error?: string }> {
-  // If running on macOS, ensure background Spotify runtime is running
-  if (process.platform === 'darwin') {
+  const mode = getHeadlessMode();
+  if (mode === 'pseudo' && process.platform === 'darwin') {
     try {
       const isAppRunning = await applescript.isSpotifyRunning();
       if (!isAppRunning) {
         await applescript.launchSpotify(true);
-        await new Promise((r) => setTimeout(r, 600));
       }
     } catch {}
     return { ready: true };
   }
 
-  if (isDaemonRunning()) return { ready: true };
-  if (!isLibrespotInstalled()) {
-    return { ready: false, error: 'librespot is not installed. Install it with: brew install librespot' };
+  if (!standalone.isStandaloneSupported()) {
+    return {
+      ready: false,
+      error: 'ffplay is required for total headless playback. Install it with: brew install ffmpeg',
+    };
+  }
+  const info = await standalone.ensureStandaloneDaemon();
+  if (!info) {
+    return {
+      ready: false,
+      error: 'Failed to start standalone headless audio daemon.',
+    };
+  }
+  return { ready: true };
+}
+
+async function resolveTrackMetaByUri(uri: string): Promise<StandaloneTrackMeta | null> {
+  const trackIdMatch = uri.match(/(?:spotify:track:|open\.spotify\.com\/track\/)([a-zA-Z0-9]+)/);
+  const trackId = trackIdMatch ? trackIdMatch[1] : null;
+  if (!trackId) return null;
+
+  const token = (await getSpotifyApiToken()) || (await getValidUserToken());
+  if (token) {
+    try {
+      const res = await fetch(`https://api.spotify.com/v1/tracks/${trackId}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (res.ok) {
+        const t: any = await res.json();
+        return {
+          id: t.uri || `spotify:track:${trackId}`,
+          name: t.name || 'Unknown Track',
+          artist: (t.artists || []).map((a: any) => a.name).join(', ') || 'Unknown Artist',
+          album: t.album?.name || '',
+          durationMs: t.duration_ms || 0,
+          spotifyUrl: t.external_urls?.spotify || `https://open.spotify.com/track/${trackId}`,
+          artworkUrl: t.album?.images?.[0]?.url,
+        };
+      }
+    } catch {}
   }
 
-  const cacheDir = getLibrespotCacheDir();
-  const credsFile = path.join(cacheDir, 'system', 'credentials.json');
-  if (!fs.existsSync(credsFile)) {
-    return { ready: false, error: 'Spotify Premium authentication required for headless playback. Run /auth to link your account.' };
-  }
+  try {
+    const res = await fetch(`https://open.spotify.com/oembed?url=https://open.spotify.com/track/${trackId}`, {
+      signal: AbortSignal.timeout(3000),
+    });
+    if (res.ok) {
+      const data: any = await res.json();
+      const title = (data.title || '').trim();
+      if (title) {
+        const hits = await searchTracks(title, 3);
+        const first = hits[0];
+        return {
+          id: `spotify:track:${trackId}`,
+          name: first?.name || title,
+          artist: first?.artist || '',
+          album: first?.album || '',
+          durationMs: first?.durationMs || 0,
+          spotifyUrl: `https://open.spotify.com/track/${trackId}`,
+          artworkUrl: data.thumbnail_url,
+        };
+      }
+    }
+  } catch {}
 
-  const res = startLibrespotDaemon();
-  return { ready: res.success, error: res.message };
+  return null;
 }
 
 export async function getTrackInfo(): Promise<TrackInfo | null> {
-  const engine = await getActivePlaybackEngine();
-  if (engine === 'applescript') {
+  if (standalone.isHandoffInProgress()) {
+    return (await standalone.standaloneGetState()) || (await applescript.getTrackInfo({ skipSessionSave: true }));
+  }
+  if (await syncIfSpotifyAppOpen(false)) {
     return applescript.getTrackInfo();
   }
 
-  // Headless mode
-  if (!isHeadlessReady()) {
-    return null;
-  }
-
-  await ensureHeadlessDaemonReady();
-  return webPlayer.getWebPlaybackState();
+  return standalone.standaloneGetState();
 }
 
 export async function play(uri?: string): Promise<PlayResult> {
@@ -111,8 +276,9 @@ export async function play(uri?: string): Promise<PlayResult> {
 
   // 1. Explicit URI requested: play it directly
   if (uri) {
-    if (engine === 'applescript') {
-      await applescript.playUri(uri);
+    if (engine === 'applescript' || (getHeadlessMode() === 'pseudo' && process.platform === 'darwin')) {
+      const hasOpenWindow = (await applescript.getSpotifyWindowCount()) > 0;
+      await applescript.playUri(uri, !hasOpenWindow);
       await new Promise((r) => setTimeout(r, 400));
       const track = await applescript.getTrackInfo();
       return {
@@ -140,22 +306,23 @@ export async function play(uri?: string): Promise<PlayResult> {
       };
     }
 
-    const playRes = await webPlayer.webPlayDetailed(uri);
-    let track: TrackInfo | null = null;
-    if (playRes.success) {
-      for (let i = 0; i < 5; i++) {
-        await new Promise((r) => setTimeout(r, 250));
-        track = await webPlayer.getWebPlaybackState();
-        if (track && track.state === 'playing') break;
-      }
+    const meta = await resolveTrackMetaByUri(uri);
+    if (!meta) {
+      return {
+        success: false,
+        state: 'error',
+        message: `Could not resolve metadata for URI: ${uri}`,
+      };
     }
+
+    const playRes = await standalone.standalonePlayTrack(meta);
     return {
       success: playRes.success,
       state: playRes.success ? 'started' : 'error',
-      track,
+      track: playRes.track || null,
       message: playRes.success
-        ? (track ? `Playing: ${track.name} by ${track.artist}` : 'Playing track')
-        : (playRes.error || 'Failed to start playback on headless player.'),
+        ? `Playing: ${meta.name}${meta.artist ? ' by ' + meta.artist : ''}`
+        : playRes.error || 'Failed to start standalone playback.',
     };
   }
 
@@ -178,12 +345,12 @@ export async function play(uri?: string): Promise<PlayResult> {
         await applescript.play();
       } catch {}
     } else {
-      await webPlayer.webPlayDetailed();
+      await standalone.standaloneResume();
     }
 
     let after: TrackInfo | null = null;
     for (let i = 0; i < 4; i++) {
-      await new Promise((r) => setTimeout(r, 200));
+      await new Promise((r) => setTimeout(r, 150));
       after = await getTrackInfo();
       if (after && after.state === 'playing') break;
     }
@@ -198,17 +365,11 @@ export async function play(uri?: string): Promise<PlayResult> {
     }
   }
 
-  // C. Spotify is closed or idle: restore from saved session (track + playlist context + seek position)
+  // C. Restore from saved session (track + seek position)
   const session = loadLastSession();
   if (session && session.trackUri) {
-    if (process.platform === 'darwin') {
+    if (engine === 'applescript' || (getHeadlessMode() === 'pseudo' && process.platform === 'darwin')) {
       try {
-        const isRunning = await applescript.isSpotifyRunning();
-        if (!isRunning) {
-          await applescript.launchSpotify(true);
-          await new Promise((r) => setTimeout(r, 600));
-        }
-
         const positionSec = Math.floor(session.positionMs / 1000);
         await applescript.playInContext(session.trackUri, session.contextUri, positionSec, true);
 
@@ -219,20 +380,6 @@ export async function play(uri?: string): Promise<PlayResult> {
           if (after && after.state === 'playing') break;
         }
 
-        // If AppleScript didn't start playing, fallback to Web API
-        if (!after || after.state !== 'playing') {
-          await webPlayer.webPlayDetailed({
-            uri: session.trackUri,
-            contextUri: session.contextUri,
-            positionMs: session.positionMs,
-          });
-          for (let i = 0; i < 4; i++) {
-            await new Promise((r) => setTimeout(r, 200));
-            after = await getTrackInfo();
-            if (after && after.state === 'playing') break;
-          }
-        }
-
         if (after && positionSec > 2 && Math.abs(after.positionSec - positionSec) > 3) {
           try {
             await applescript.seek(positionSec);
@@ -240,57 +387,40 @@ export async function play(uri?: string): Promise<PlayResult> {
             after.positionFormatted = applescript.formatTime(positionSec);
           } catch {}
         }
-        await applescript.dismissSpotifyWindow();
+        await applescript.dismissSpotifyWindowLoop(1500);
 
-        const track = after || {
+        return {
+          success: true,
+          state: 'resumed',
+          track: after,
+          message: `Resumed: ${session.trackName} by ${session.artist}`,
+        };
+      } catch {}
+    } else if (session.trackName) {
+      // Standalone 100% headless resume — never opens Spotify.app
+      const playRes = await standalone.standalonePlayTrack(
+        {
           id: session.trackUri,
           name: session.trackName,
           artist: session.artist,
           album: session.album,
           durationMs: session.durationMs,
-          durationFormatted: applescript.formatTime(session.durationMs / 1000),
-          positionSec,
-          positionFormatted: applescript.formatTime(positionSec),
-          progressPercent: session.durationMs > 0 ? (session.positionMs / session.durationMs) * 100 : 0,
-          volume: 75,
-          state: 'playing',
-          isRepeating: false,
-          isShuffling: false,
-          contextUri: session.contextUri,
-        };
-
+        },
+        { positionMs: session.positionMs }
+      );
+      if (playRes.success) {
         return {
           success: true,
           state: 'resumed',
-          track,
-          message: `Resumed: ${session.trackName} by ${session.artist}`,
+          track: playRes.track || null,
+          message: `Resumed: ${session.trackName}${session.artist ? ' by ' + session.artist : ''}`,
         };
-      } catch {}
-    } else {
-      // Non-macOS headless
-      if (isHeadlessReady()) {
-        await ensureHeadlessDaemonReady();
-        const playRes = await webPlayer.webPlayDetailed({
-          uri: session.trackUri,
-          contextUri: session.contextUri,
-          positionMs: session.positionMs,
-        });
-
-        if (playRes.success) {
-          let after: TrackInfo | null = null;
-          for (let i = 0; i < 4; i++) {
-            await new Promise((r) => setTimeout(r, 250));
-            after = await webPlayer.getWebPlaybackState();
-            if (after && after.state === 'playing') break;
-          }
-          return {
-            success: true,
-            state: 'resumed',
-            track: after,
-            message: `Resumed: ${session.trackName} by ${session.artist}`,
-          };
-        }
       }
+      return {
+        success: false,
+        state: 'error',
+        message: playRes.error || `Could not resume ${session.trackName}.`,
+      };
     }
   }
 
@@ -309,7 +439,7 @@ export async function pause(): Promise<boolean> {
     return true;
   }
 
-  return webPlayer.webPause();
+  return standalone.standalonePause();
 }
 
 export async function togglePlay(): Promise<boolean> {
@@ -319,13 +449,7 @@ export async function togglePlay(): Promise<boolean> {
     return true;
   }
 
-  if (!isHeadlessReady()) {
-    await applescript.togglePlay();
-    return true;
-  }
-
-  await ensureHeadlessDaemonReady();
-  return webPlayer.webTogglePlay();
+  return standalone.standaloneTogglePlay();
 }
 
 export async function next(): Promise<boolean> {
@@ -335,7 +459,7 @@ export async function next(): Promise<boolean> {
     return true;
   }
 
-  return webPlayer.webNext();
+  return standalone.standaloneNext();
 }
 
 export async function previous(): Promise<boolean> {
@@ -345,7 +469,7 @@ export async function previous(): Promise<boolean> {
     return true;
   }
 
-  return webPlayer.webPrevious();
+  return standalone.standalonePrevious();
 }
 
 export async function setVolume(volume: number): Promise<number> {
@@ -354,9 +478,7 @@ export async function setVolume(volume: number): Promise<number> {
     return applescript.setVolume(volume);
   }
 
-  const clamped = Math.min(100, Math.max(0, volume));
-  await webPlayer.webSetVolume(clamped);
-  return clamped;
+  return standalone.standaloneSetVolume(volume);
 }
 
 export async function adjustVolume(delta: number): Promise<number> {
@@ -365,11 +487,7 @@ export async function adjustVolume(delta: number): Promise<number> {
     return applescript.adjustVolume(delta);
   }
 
-  const current = await webPlayer.getWebPlaybackState();
-  const curVol = current?.volume ?? 50;
-  const newVol = Math.min(100, Math.max(0, curVol + delta));
-  await webPlayer.webSetVolume(newVol);
-  return newVol;
+  return standalone.standaloneAdjustVolume(delta);
 }
 
 export async function seek(positionSec: number): Promise<applescript.SeekResult> {
@@ -378,15 +496,7 @@ export async function seek(positionSec: number): Promise<applescript.SeekResult>
     return applescript.seek(positionSec);
   }
 
-  await webPlayer.webSeek(Math.floor(positionSec * 1000));
-  const current = await webPlayer.getWebPlaybackState();
-  const durSec = current ? Math.floor(current.durationMs / 1000) : 0;
-  return {
-    positionSec,
-    durationSec: durSec,
-    positionFormatted: applescript.formatTime(positionSec),
-    durationFormatted: applescript.formatTime(durSec),
-  };
+  return standalone.standaloneSeek(positionSec);
 }
 
 export async function seekRelative(deltaSec: number): Promise<applescript.SeekResult> {
@@ -395,18 +505,7 @@ export async function seekRelative(deltaSec: number): Promise<applescript.SeekRe
     return applescript.seekRelative(deltaSec);
   }
 
-  const current = await webPlayer.getWebPlaybackState();
-  const curSec = current?.positionSec ?? 0;
-  const durSec = current ? Math.floor(current.durationMs / 1000) : 0;
-  const targetSec = Math.max(0, Math.min(durSec, curSec + deltaSec));
-
-  await webPlayer.webSeek(Math.floor(targetSec * 1000));
-  return {
-    positionSec: targetSec,
-    durationSec: durSec,
-    positionFormatted: applescript.formatTime(targetSec),
-    durationFormatted: applescript.formatTime(durSec),
-  };
+  return standalone.standaloneSeekRelative(deltaSec);
 }
 
 export async function setShuffle(enabled?: boolean): Promise<boolean> {
@@ -415,7 +514,7 @@ export async function setShuffle(enabled?: boolean): Promise<boolean> {
     return applescript.setShuffle(enabled);
   }
 
-  return webPlayer.webSetShuffle(enabled);
+  return standalone.standaloneSetShuffle(enabled);
 }
 
 export async function setRepeat(enabled?: boolean): Promise<boolean> {
@@ -424,39 +523,46 @@ export async function setRepeat(enabled?: boolean): Promise<boolean> {
     return applescript.setRepeat(enabled);
   }
 
-  return webPlayer.webSetRepeat(enabled ? 'context' : 'off');
+  return standalone.standaloneSetRepeat(enabled);
 }
 
 export async function playUriDetailed(
   uri: string,
   inBackground = true,
-  smooth = true
+  smooth = true,
+  trackHint?: Partial<StandaloneTrackMeta>
 ): Promise<{ success: boolean; error?: string }> {
   const engine = await getActivePlaybackEngine();
-  if (engine === 'applescript') {
-    await applescript.playUri(uri, inBackground, smooth);
+  if (engine === 'applescript' || (getHeadlessMode() === 'pseudo' && process.platform === 'darwin')) {
+    const hasOpenWindow = (await applescript.getSpotifyWindowCount()) > 0;
+    await applescript.playUri(uri, hasOpenWindow ? false : inBackground);
     return { success: true };
   }
 
-  if (!isHeadlessReady()) {
+  const meta: StandaloneTrackMeta | null =
+    trackHint && trackHint.name
+      ? {
+          id: uri,
+          name: trackHint.name,
+          artist: trackHint.artist || '',
+          album: trackHint.album || '',
+          durationMs: trackHint.durationMs || 0,
+          spotifyUrl: trackHint.spotifyUrl || uri,
+          artworkUrl: trackHint.artworkUrl,
+        }
+      : await resolveTrackMetaByUri(uri);
+
+  if (!meta) {
     return {
       success: false,
-      error: 'Headless mode requires Spotify Premium authentication. Run /auth or spotify auth.',
+      error: `Could not resolve track details for ${uri}.`,
     };
   }
 
-  const daemonStatus = await ensureHeadlessDaemonReady();
-  if (!daemonStatus.ready) {
-    return {
-      success: false,
-      error: daemonStatus.error || 'Headless audio daemon failed to start.',
-    };
-  }
-
-  const webRes = await webPlayer.webPlayDetailed(uri);
+  const res = await standalone.standalonePlayTrack(meta);
   return {
-    success: webRes.success,
-    error: webRes.error,
+    success: res.success,
+    error: res.error,
   };
 }
 
@@ -470,13 +576,18 @@ export async function playSearch(
   inBackground = true
 ): Promise<{ trackName: string; hasDirectUri: boolean; success: boolean; track?: TrackInfo | null; error?: string }> {
   const engine = await getActivePlaybackEngine();
-  if (engine === 'applescript') {
-    const res = await applescript.playSearch(query);
+  if (engine === 'applescript' || (getHeadlessMode() === 'pseudo' && process.platform === 'darwin')) {
+    const hasOpenWindow = (await applescript.getSpotifyWindowCount()) > 0;
+    const hideWindow = hasOpenWindow ? false : inBackground;
+    const res = await applescript.playSearch(query, hideWindow);
     let track: TrackInfo | null = null;
     for (let i = 0; i < 3; i++) {
       await new Promise((r) => setTimeout(r, 200));
       track = await applescript.getTrackInfo();
       if (track && track.state === 'playing') break;
+    }
+    if (hideWindow) {
+      await applescript.dismissSpotifyWindowLoop(1500);
     }
     return {
       trackName: track ? `${track.name} by ${track.artist}` : res.trackName,
@@ -486,50 +597,62 @@ export async function playSearch(
     };
   }
 
-  if (!isHeadlessReady()) {
-    return {
-      trackName: query,
-      hasDirectUri: false,
-      success: false,
-      error: 'Headless mode requires Spotify Premium authentication. Run /auth or spotify auth.',
-    };
-  }
-
+  // Standalone 100% headless playback ('total' mode): never opens Spotify.app
   const daemonStatus = await ensureHeadlessDaemonReady();
   if (!daemonStatus.ready) {
     return {
       trackName: query,
       hasDirectUri: false,
       success: false,
-      error: daemonStatus.error || 'Headless audio daemon failed to start.',
+      error: daemonStatus.error || 'Standalone headless audio daemon failed to start.',
     };
   }
 
-  const uri = await resolveSpotifyUri(query);
-  if (uri) {
-    const playRes = await webPlayer.webPlayDetailed(uri);
-    let track: TrackInfo | null = null;
-    if (playRes.success) {
-      for (let i = 0; i < 5; i++) {
-        await new Promise((r) => setTimeout(r, 250));
-        track = await webPlayer.getWebPlaybackState();
-        if (track && track.state === 'playing') break;
-      }
-    }
-    return {
-      trackName: track ? `${track.name} by ${track.artist}` : query,
-      hasDirectUri: true,
-      success: playRes.success,
-      track,
-      error: playRes.error,
-    };
+  const results = await searchTracks(query, 8, { skipUriResolution: true });
+  const queue: StandaloneTrackMeta[] = results.map((item) => ({
+    id: item.uri || `standalone:${item.id}`,
+    name: item.name,
+    artist: item.artist,
+    album: item.album,
+    durationMs: item.durationMs,
+    spotifyUrl: item.uri || undefined,
+  }));
+
+  const primary: StandaloneTrackMeta = queue[0] || {
+    id: `standalone:${query.toLowerCase().trim()}`,
+    name: query.trim(),
+    artist: '',
+    album: '',
+    durationMs: 0,
+  };
+
+  const playRes = await standalone.standalonePlayTrack(primary, {
+    queue: queue.length > 0 ? queue : [primary],
+    queueIndex: 0,
+  });
+
+  // Resolve real Spotify URI in background (0ms latency impact) so if Spotify.app opens later
+  // it can hand off and synchronize seamlessly at the exact timestamp.
+  if (playRes.success && !primary.id.startsWith('spotify:track:') && primary.name) {
+    resolveSpotifyUri(primary.name, primary.artist)
+      .then((resolvedUri) => {
+        if (resolvedUri) {
+          standalone.standaloneUpdateTrackUri(resolvedUri).catch(() => {});
+        }
+      })
+      .catch(() => {});
   }
 
   return {
-    trackName: query,
-    hasDirectUri: false,
-    success: false,
-    error: `Could not find a matching track for "${query}". Try: /search ${query}`,
+    trackName: playRes.track
+      ? `${playRes.track.name}${playRes.track.artist ? ' by ' + playRes.track.artist : ''}`
+      : primary.artist
+      ? `${primary.name} by ${primary.artist}`
+      : primary.name,
+    hasDirectUri: true,
+    success: playRes.success,
+    track: playRes.track,
+    error: playRes.error,
   };
 }
 
@@ -561,3 +684,11 @@ export {
   loadSavedAuth,
   clearSavedAuth,
 } from './oauth.ts';
+
+export {
+  getStandaloneStatus,
+  ensureStandaloneDaemon,
+  stopStandaloneDaemon,
+  isStandaloneRunning,
+  isStandaloneSupported,
+} from './standalone.ts';

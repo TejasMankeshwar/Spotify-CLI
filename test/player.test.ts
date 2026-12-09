@@ -6,14 +6,20 @@ import { renderProgressBar, renderVolumeBar } from '../src/ui/progress.ts';
 import { stripAnsi } from '../src/ui/ansi.ts';
 import { parseVolumeInput, parseSeekInput } from '../src/spotify/applescript.ts';
 import { searchTracks, resolveSpotifyUri } from '../src/spotify/search.ts';
-import { loadTrackCache, loadLastSession, saveLastSession } from '../src/config.ts';
+import { loadTrackCache, loadLastSession, saveLastSession, loadConfig, saveConfig } from '../src/config.ts';
 import { renderBanner, applyGradient, DEFAULT_GRADIENT_STOPS } from '../src/ui/banner.ts';
 import { parseLyricsMode } from '../src/spotify/lyrics.ts';
 import { computeChunkState, prepareLyricsLines } from '../src/ui/dynamic-lyrics.ts';
 import { containsIndic, containsUrdu, transliterateIndic, transliterateUrdu, transliterateLyrics } from '../src/spotify/transliterate.ts';
 import { getDaemonStatus, isLibrespotInstalled, startLibrespotDaemon } from '../src/spotify/daemon.ts';
-import { getActivePlaybackEngine, isHeadlessReady, play, playUriDetailed, playSearch } from '../src/spotify/player.ts';
+import { getActivePlaybackEngine, isHeadlessReady, play, playUriDetailed, playSearch, getStandaloneStatus, isStandaloneSupported, getHeadlessMode, setHeadlessMode } from '../src/spotify/player.ts';
 import { formatMs, webPlayDetailed } from '../src/spotify/web-player.ts';
+import {
+  toPerceptualGain,
+  acquireHandoffLock,
+  isHandoffInProgress,
+  releaseHandoffLock,
+} from '../src/spotify/standalone.ts';
 import type { TrackInfo, LyricsResult, LyricLine } from '../src/spotify/types.ts';
 
 const mockTrack: TrackInfo = {
@@ -452,6 +458,75 @@ test('containsUrdu and transliterateUrdu romanize Urdu lyrics into English scrip
     transliterateUrdu('تنہائیوں میں یادیں ستاتی ہیں'),
     'Tanhaiyon main yaadein sataati hain'
   );
+});
+
+test('standalone headless engine detects ffplay and yt-dlp binaries cleanly', () => {
+  const status = getStandaloneStatus();
+  assert.equal(typeof status.running, 'boolean');
+  assert.equal(isStandaloneSupported(), Boolean(status.ffplayPath));
+  assert.ok(status.ffplayPath && status.ffplayPath.includes('ffplay'));
+});
+
+test('headless mode can switch cleanly between total and pseudo', async () => {
+  const orig = getHeadlessMode();
+  await setHeadlessMode('pseudo');
+  assert.equal(getHeadlessMode(), 'pseudo');
+  await setHeadlessMode('total');
+  assert.equal(getHeadlessMode(), 'total');
+  await setHeadlessMode(orig);
+  assert.equal(getHeadlessMode(), orig);
+});
+
+test('toPerceptualGain maps 0-100 volume onto Spotify-aligned logarithmic gain', () => {
+  assert.equal(toPerceptualGain(0), 0);
+  assert.equal(toPerceptualGain(100), 1);
+  assert.ok(toPerceptualGain(50) < 0.25 && toPerceptualGain(50) > 0.1);
+  assert.ok(toPerceptualGain(65) > toPerceptualGain(50));
+  assert.ok(toPerceptualGain(65) < 0.4);
+});
+
+test('PlaybackSession clears stale contextUri on track change and handoff lock coordinates callers', () => {
+  const original = loadLastSession();
+
+  saveLastSession({
+    trackUri: 'spotify:track:4DpNNXFMMxQEKl7r0ykkWA',
+    trackName: 'Play Date',
+    artist: 'Melanie Martinez',
+    album: 'Cry Baby',
+    contextUri: 'spotify:album:5JpH5T1sCYnUyZD6TM0QaY',
+    positionMs: 45000,
+    durationMs: 180000,
+    source: 'applescript',
+    pendingAppSync: false,
+  });
+
+  saveLastSession({
+    trackUri: 'spotify:track:3U1WcMJWGIVIDU5OIEjAvX',
+    trackName: 'Mat Jao',
+    artist: 'AUR',
+    album: 'Safarnama',
+    positionMs: 90000,
+    durationMs: 297941,
+    source: 'standalone',
+    pendingAppSync: true,
+  });
+
+  const switched = loadLastSession();
+  assert.equal(switched?.trackUri, 'spotify:track:3U1WcMJWGIVIDU5OIEjAvX');
+  assert.equal(switched?.contextUri, undefined);
+  assert.equal(switched?.source, 'standalone');
+  assert.equal(switched?.pendingAppSync, true);
+
+  releaseHandoffLock();
+  assert.equal(acquireHandoffLock(), true);
+  assert.equal(isHandoffInProgress(), true);
+  assert.equal(acquireHandoffLock(), false);
+  releaseHandoffLock();
+  assert.equal(isHandoffInProgress(), false);
+
+  if (original) {
+    saveLastSession(original);
+  }
 });
 
 

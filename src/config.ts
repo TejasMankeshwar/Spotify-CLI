@@ -3,10 +3,18 @@ import path from 'node:path';
 import os from 'node:os';
 import type { ThemeName } from './theme.ts';
 
+export type HeadlessMode = 'total' | 'pseudo';
+
 export interface UserConfig {
   theme: ThemeName;
   volumeStep: number;
   autoDisplayCardOnPlay: boolean;
+  headlessMode?: HeadlessMode;
+  volume?: number;
+  volumeDirtyForApp?: boolean;
+  isShuffling?: boolean;
+  isRepeating?: boolean;
+  settingsDirtyForApp?: boolean;
   spotifyClientId?: string;
   spotifyClientSecret?: string;
 }
@@ -20,12 +28,16 @@ export interface PlaybackSession {
   positionMs: number;
   durationMs: number;
   timestamp: number;
+  source?: 'standalone' | 'applescript';
+  pendingAppSync?: boolean;
 }
 
 const DEFAULT_CONFIG: UserConfig = {
   theme: 'spotify',
   volumeStep: 5,
   autoDisplayCardOnPlay: true,
+  headlessMode: 'total',
+  volume: 75,
 };
 
 const CONFIG_DIR = path.join(os.homedir(), '.config', 'spotify-cli');
@@ -93,50 +105,57 @@ export function saveTrackCacheItem(key: string, uri: string): void {
   } catch { }
 }
 
-export function loadConfig(): UserConfig {
-  try {
-    if (fs.existsSync(CONFIG_FILE)) {
-      const data = fs.readFileSync(CONFIG_FILE, 'utf-8');
-      return { ...DEFAULT_CONFIG, ...JSON.parse(data) };
-    }
-  } catch {
-    // Fall back to defaults
-  }
-  return { ...DEFAULT_CONFIG };
-}
-
-export function saveConfig(config: Partial<UserConfig>): UserConfig {
-  try {
-    if (!fs.existsSync(CONFIG_DIR)) {
-      fs.mkdirSync(CONFIG_DIR, { recursive: true });
-    }
-    const current = loadConfig();
-    const updated = { ...current, ...config };
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify(updated, null, 2), 'utf-8');
-    return updated;
-  } catch {
-    return { ...DEFAULT_CONFIG, ...config };
-  }
-}
-
+let inMemoryConfig: UserConfig | null = null;
 let inMemorySession: PlaybackSession | null = null;
 
-function getSessionFilePath(): string {
+function getWritableDataFile(fileName: string, primaryFile: string): string {
   try {
     if (!fs.existsSync(CONFIG_DIR)) {
       fs.mkdirSync(CONFIG_DIR, { recursive: true });
     }
     fs.accessSync(CONFIG_DIR, fs.constants.R_OK | fs.constants.W_OK);
-    return SESSION_FILE;
+    return primaryFile;
   } catch {
     const fallbackDir = path.join(os.tmpdir(), 'spotify-cli');
     try {
       if (!fs.existsSync(fallbackDir)) {
         fs.mkdirSync(fallbackDir, { recursive: true });
       }
-    } catch { }
-    return path.join(fallbackDir, 'session.json');
+    } catch {}
+    return path.join(fallbackDir, fileName);
   }
+}
+
+export function loadConfig(): UserConfig {
+  try {
+    const filePath = getWritableDataFile('config.json', CONFIG_FILE);
+    if (fs.existsSync(filePath)) {
+      const data = fs.readFileSync(filePath, 'utf-8');
+      inMemoryConfig = { ...DEFAULT_CONFIG, ...JSON.parse(data) };
+      return inMemoryConfig;
+    }
+  } catch {}
+  return inMemoryConfig ? { ...inMemoryConfig } : { ...DEFAULT_CONFIG };
+}
+
+export function saveConfig(config: Partial<UserConfig>): UserConfig {
+  const current = loadConfig();
+  const updated: UserConfig = { ...current, ...config };
+  inMemoryConfig = updated;
+  try {
+    const filePath = getWritableDataFile('config.json', CONFIG_FILE);
+    fs.writeFileSync(filePath, JSON.stringify(updated, null, 2), 'utf-8');
+  } catch {}
+  return updated;
+}
+
+function getSessionFilePath(): string {
+  return getWritableDataFile('session.json', SESSION_FILE);
+}
+
+export function getHeadlessMode(): HeadlessMode {
+  const cfg = loadConfig();
+  return cfg.headlessMode === 'pseudo' ? 'pseudo' : 'total';
 }
 
 export function loadLastSession(): PlaybackSession | null {
@@ -164,8 +183,10 @@ export function saveLastSession(update: Partial<PlaybackSession>): void {
     durationMs: 0,
     timestamp: Date.now(),
   };
+  const isNewTrack = Boolean(update.trackUri && current.trackUri && update.trackUri !== current.trackUri);
   const merged: PlaybackSession = {
     ...current,
+    ...(isNewTrack && update.contextUri === undefined ? { contextUri: undefined } : {}),
     ...update,
     timestamp: Date.now(),
   };

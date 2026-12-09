@@ -29,6 +29,11 @@ import {
   startLibrespotInteractiveAuth,
   isHeadlessReady,
   isSpotifyRunning,
+  getStandaloneStatus,
+  ensureStandaloneDaemon,
+  stopStandaloneDaemon,
+  getHeadlessMode,
+  setHeadlessMode,
 } from './spotify/player.ts';
 import { fetchLyrics, parseLyricsMode } from './spotify/lyrics.ts';
 import { renderTrackCard, renderCompactTicker, renderHelpCard } from './ui/card.ts';
@@ -161,7 +166,12 @@ async function main() {
 
         const spinner = createSpinner(`Playing "${selected.name}"...`).start();
         if (selected.uri) {
-          const res = await playUriDetailed(selected.uri);
+          const res = await playUriDetailed(selected.uri, true, true, {
+            name: selected.name,
+            artist: selected.artist,
+            album: selected.album,
+            durationMs: selected.durationMs,
+          });
           if (res.success) {
             spinner.succeed(`Playing: ${theme.primary(selected.name)} by ${theme.secondary(selected.artist)}`);
           } else {
@@ -249,45 +259,65 @@ async function main() {
     }
 
     case 'engine': {
-      const engine = await getActivePlaybackEngine();
-      const dStatus = getDaemonStatus();
-      process.stdout.write(`\n${bold('Spotify-CLI Playback Engine:')}\n`);
-      if (engine === 'applescript') {
-        process.stdout.write(`  Engine:   ${theme.playing('● Spotify Desktop App (AppleScript)')}\n`);
-        process.stdout.write(`  Quality:  320 kbps (Desktop client)\n`);
-      } else {
-        process.stdout.write(`  Engine:   ${theme.playing('● Headless Daemon (librespot)')}\n`);
-        process.stdout.write(`  Quality:  320 kbps Extreme (CoreAudio rodio)\n`);
-        process.stdout.write(`  RAM/CPU:  ~20 MB RAM / <0.5% CPU (Headless)\n`);
+      const sub = (rest || '').toLowerCase().trim();
+      if (sub === 'total' || sub === 'standalone' || sub === 'ffplay' || sub === 'full') {
+        await setHeadlessMode('total');
+        process.stdout.write(`${theme.playing('✔')} Switched to ${bold('Total Headless Mode')} (100% standalone ffplay · Never opens Spotify.app)\n`);
+        process.exit(0);
       }
-      process.stdout.write(`  Daemon:   ${dStatus.running ? theme.playing(`Running (PID: ${dStatus.pid})`) : theme.muted('Stopped')}\n\n`);
+      if (sub === 'pseudo' || sub === 'minimized' || sub === 'spotify' || sub === 'app') {
+        await setHeadlessMode('pseudo');
+        process.stdout.write(`${theme.playing('✔')} Switched to ${bold('Pseudo Headless Mode')} (Minimized 0-window Spotify.app · Instant native audio)\n`);
+        process.exit(0);
+      }
+
+      const engine = await getActivePlaybackEngine();
+      const mode = getHeadlessMode();
+      const sStatus = getStandaloneStatus();
+      process.stdout.write(`\n${bold('Spotify-CLI Playback Engine:')}\n`);
+      process.stdout.write(
+        `  Setting:  ${theme.secondary(mode === 'total' ? 'TOTAL HEADLESS (Standalone ffplay)' : 'PSEUDO HEADLESS (Minimized Spotify.app)')}\n`
+      );
+      if (engine === 'applescript') {
+        process.stdout.write(`  Active:   ${theme.playing('● Spotify Desktop App (AppleScript / Pseudo Headless)')}\n`);
+        process.stdout.write(`  Quality:  320 kbps Official DRM\n`);
+      } else if (mode === 'pseudo' && !sStatus.running) {
+        process.stdout.write(`  Active:   ${theme.playing('● Pseudo Headless (Minimized Spotify.app · Standby)')}\n`);
+        process.stdout.write(`  Quality:  320 kbps Official DRM · Instant start & native volume\n`);
+      } else {
+        process.stdout.write(`  Active:   ${theme.playing('● Total Headless Audio (ffplay CoreAudio)')}\n`);
+        process.stdout.write(`  Mode:     100% Headless (0 windows · Never opens Spotify.app)\n`);
+      }
+      process.stdout.write(`  Daemon:   ${sStatus.running ? theme.playing(`Running (PID: ${sStatus.pid})`) : theme.muted('Standby')}\n`);
+      process.stdout.write(`  Switch:   spotify engine total | spotify engine pseudo\n\n`);
       process.exit(0);
     }
 
     case 'daemon': {
       const subCmd = (args[0] || '').toLowerCase().trim();
-      const dStatus = getDaemonStatus();
+      const sStatus = getStandaloneStatus();
 
       if (subCmd === 'start') {
-        const res = startLibrespotDaemon();
-        if (res.success) {
-          process.stdout.write(`${theme.playing('✔')} ${res.message}\n`);
+        const info = await ensureStandaloneDaemon();
+        if (info) {
+          process.stdout.write(`${theme.playing('✔')} Standalone headless daemon running (PID: ${info.pid})\n`);
         } else {
-          process.stdout.write(`${theme.paused('✖')} ${res.message}\n`);
+          process.stdout.write(`${theme.paused('✖')} Failed to start standalone daemon.\n`);
         }
       } else if (subCmd === 'stop') {
-        const res = stopLibrespotDaemon();
+        const res = await stopStandaloneDaemon();
+        stopLibrespotDaemon();
         process.stdout.write(`${theme.playing('✔')} ${res.message}\n`);
       } else if (subCmd === 'restart') {
-        stopLibrespotDaemon();
-        await new Promise((r) => setTimeout(r, 400));
-        const res = startLibrespotDaemon();
-        process.stdout.write(`${theme.playing('✔')} Restarted daemon: ${res.message}\n`);
+        await stopStandaloneDaemon();
+        await new Promise((r) => setTimeout(r, 250));
+        const info = await ensureStandaloneDaemon();
+        process.stdout.write(`${theme.playing('✔')} ${info ? `Restarted standalone daemon (PID: ${info.pid})` : 'Failed to restart daemon'}\n`);
       } else {
-        process.stdout.write(`\n${bold('Headless Audio Daemon (librespot):')}\n`);
-        process.stdout.write(`  Installed:  ${dStatus.installed ? theme.playing('YES') + ' (' + dStatus.binaryPath + ')' : theme.paused('NO (brew install librespot)')}\n`);
-        process.stdout.write(`  Status:     ${dStatus.running ? theme.playing('RUNNING') + ` (PID: ${dStatus.pid})` : theme.muted('STOPPED')}\n`);
-        process.stdout.write(`  Cache:      ${theme.muted(dStatus.cacheDir)}\n`);
+        process.stdout.write(`\n${bold('Standalone Headless Audio Daemon:')}\n`);
+        process.stdout.write(`  ffplay:     ${sStatus.ffplayPath ? theme.playing('YES') + ' (' + sStatus.ffplayPath + ')' : theme.paused('NO (brew install ffmpeg)')}\n`);
+        process.stdout.write(`  yt-dlp:     ${sStatus.ytdlpPath ? theme.playing('YES') + ' (' + sStatus.ytdlpPath + ')' : theme.paused('NO')}\n`);
+        process.stdout.write(`  Status:     ${sStatus.running ? theme.playing('RUNNING') + ` (PID: ${sStatus.pid})` : theme.muted('STOPPED')}\n`);
         process.stdout.write(`  Usage:      spotify daemon start | stop | restart\n\n`);
       }
       process.exit(0);
