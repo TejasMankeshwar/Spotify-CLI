@@ -1,5 +1,5 @@
 import type { LyricsResult, LyricLine } from './types.ts';
-import { transliterateLyrics } from './transliterate.ts';
+import { transliterateLyrics, containsIndic, containsUrdu } from './transliterate.ts';
 
 const BROWSER_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
 
@@ -25,6 +25,87 @@ export function cleanArtistName(artist: string): string {
 }
 
 // 1. LRCLIB (Open synced and plain lyrics database)
+function parseSyncedLrc(rawLrc: string): LyricLine[] {
+  const lines: LyricLine[] = [];
+  const timeRegex = /^\[(\d{2}):(\d{2})\.(\d{2,3})\](.*)$/;
+
+  for (const line of rawLrc.split('\n')) {
+    const match = line.match(timeRegex);
+    if (match) {
+      const mins = parseInt(match[1], 10);
+      const secs = parseInt(match[2], 10);
+      const text = match[4].trim();
+      lines.push({
+        timeSec: mins * 60 + secs,
+        timeFormatted: `${match[1]}:${match[2]}`,
+        text,
+      });
+    }
+  }
+
+  return lines;
+}
+
+function isRomanScriptLyrics(text: string): boolean {
+  return /[a-zA-Z]/.test(text) && !containsUrdu(text) && !containsIndic(text);
+}
+
+async function findLrclibRomanMatch(
+  track: string,
+  artist: string,
+  expectedDuration?: number,
+  requireSynced = false
+): Promise<any | null> {
+  try {
+    const params = new URLSearchParams({
+      track_name: track,
+      artist_name: artist,
+    });
+    const res = await fetch(`https://lrclib.net/api/search?${params.toString()}`, {
+      headers: {
+        'User-Agent': 'Spotify-CLI (https://github.com/developer/spotify-cli)',
+      },
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) return null;
+
+    const list: any[] = await res.json();
+    if (!Array.isArray(list)) return null;
+
+    for (const item of list) {
+      if (
+        typeof expectedDuration === 'number' &&
+        typeof item.duration === 'number' &&
+        Math.abs(item.duration - expectedDuration) > 4
+      ) {
+        continue;
+      }
+      if (item.syncedLyrics && isRomanScriptLyrics(item.syncedLyrics)) {
+        return item;
+      }
+    }
+
+    if (!requireSynced) {
+      for (const item of list) {
+        if (
+          typeof expectedDuration === 'number' &&
+          typeof item.duration === 'number' &&
+          Math.abs(item.duration - expectedDuration) > 4
+        ) {
+          continue;
+        }
+        if (item.plainLyrics && isRomanScriptLyrics(item.plainLyrics)) {
+          return item;
+        }
+      }
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 async function tryLrclib(track: string, artist: string): Promise<LyricsResult | null> {
   try {
     const params = new URLSearchParams({
@@ -41,26 +122,27 @@ async function tryLrclib(track: string, artist: string): Promise<LyricsResult | 
 
     if (!res.ok) return null;
 
-    const data: any = await res.json();
+    let data: any = await res.json();
+    const rawText = data.syncedLyrics || data.plainLyrics || '';
+
+    // If LRCLIB's top match is in Urdu or Indic script, check if a human-authored
+    // Roman-script version exists in LRCLIB search with matching duration.
+    if (rawText && (containsUrdu(rawText) || containsIndic(rawText))) {
+      const romanMatch = await findLrclibRomanMatch(
+        track,
+        artist,
+        data.duration,
+        Boolean(data.syncedLyrics)
+      );
+      if (romanMatch) {
+        data = romanMatch;
+      }
+    }
+
     const lines: LyricLine[] = [];
 
     if (data.syncedLyrics) {
-      const rawLines = data.syncedLyrics.split('\n');
-      const timeRegex = /^\[(\d{2}):(\d{2})\.(\d{2,3})\](.*)$/;
-
-      for (const line of rawLines) {
-        const match = line.match(timeRegex);
-        if (match) {
-          const mins = parseInt(match[1], 10);
-          const secs = parseInt(match[2], 10);
-          const text = match[4].trim();
-          lines.push({
-            timeSec: mins * 60 + secs,
-            timeFormatted: `${match[1]}:${match[2]}`,
-            text,
-          });
-        }
-      }
+      lines.push(...parseSyncedLrc(data.syncedLyrics));
 
       return {
         trackName: data.trackName || track,

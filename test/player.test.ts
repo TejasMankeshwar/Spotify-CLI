@@ -10,7 +10,7 @@ import { loadTrackCache, loadLastSession, saveLastSession } from '../src/config.
 import { renderBanner, applyGradient, DEFAULT_GRADIENT_STOPS } from '../src/ui/banner.ts';
 import { parseLyricsMode } from '../src/spotify/lyrics.ts';
 import { computeChunkState, prepareLyricsLines } from '../src/ui/dynamic-lyrics.ts';
-import { containsIndic, transliterateIndic, transliterateLyrics } from '../src/spotify/transliterate.ts';
+import { containsIndic, containsUrdu, transliterateIndic, transliterateUrdu, transliterateLyrics } from '../src/spotify/transliterate.ts';
 import { getDaemonStatus, isLibrespotInstalled, startLibrespotDaemon } from '../src/spotify/daemon.ts';
 import { getActivePlaybackEngine, isHeadlessReady, play, playUriDetailed, playSearch } from '../src/spotify/player.ts';
 import { formatMs, webPlayDetailed } from '../src/spotify/web-player.ts';
@@ -405,6 +405,53 @@ test('Playback session persists and loads last played track, context, and positi
   if (original) {
     saveLastSession(original);
   }
+});
+
+test('containsUrdu and transliterateUrdu romanize Urdu lyrics into English script', () => {
+  assert.equal(containsUrdu('تیری میری کہانی ہے بارشوں کا پانی'), true);
+  assert.equal(containsUrdu('Hello world'), false);
+
+  const romanizedLine = transliterateUrdu('دل میں تم ہو، آنکھوں میں خواب ہیں');
+  assert.equal(containsUrdu(romanizedLine), false);
+  assert.ok(romanizedLine.toLowerCase().includes('dil'));
+  assert.ok(romanizedLine.toLowerCase().includes('tum'));
+
+  const urduLyrics: LyricsResult = {
+    trackName: 'Khamoshiyan',
+    artistName: 'Arijit Singh',
+    synced: true,
+    lines: [
+      { timeSec: 12, timeFormatted: '00:12', text: 'تیرا میرا رشتہ ہے کیسا' },
+      { timeSec: 18, timeFormatted: '00:18', text: 'دل نہیں لگتا تیرے بنا' },
+    ],
+  };
+
+  const result = transliterateLyrics(urduLyrics);
+  assert.equal(result.transliterated, true);
+  assert.equal(containsUrdu(result.lines[0].text), false);
+  assert.equal(containsUrdu(result.lines[1].text), false);
+  assert.ok(result.lines[0].text.toLowerCase().includes('tera'));
+  assert.ok(result.lines[1].text.toLowerCase().includes('dil'));
+  assert.ok(result.lines[1].text.toLowerCase().includes('nahin'));
+  assert.ok(result.lines[1].text.toLowerCase().includes('lagta'));
+  assert.ok(result.lines[1].text.toLowerCase().includes('bina'));
+
+  assert.equal(
+    transliterateUrdu('تیری میری کہانی ہے بارشوں کا پانی'),
+    'Teri meri kahani hai baarishon ka paani'
+  );
+  assert.equal(
+    transliterateUrdu('عشق میں مر جاواں'),
+    'Ishq main mar jaawaan'
+  );
+  assert.equal(
+    transliterateUrdu('بےقرار دل کو ابھی انتظار ہے'),
+    'Beqaraar dil ko abhi intezaar hai'
+  );
+  assert.equal(
+    transliterateUrdu('تنہائیوں میں یادیں ستاتی ہیں'),
+    'Tanhaiyon main yaadein sataati hain'
+  );
 });
 
 

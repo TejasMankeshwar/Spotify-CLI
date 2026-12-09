@@ -77,7 +77,7 @@ function completer(line: string): [string[], string] {
   return [hits.length ? hits : SLASH_COMMANDS, line];
 }
 
-function createReplInterface(): readline.Interface {
+function createReplInterface(history: string[] = []): readline.Interface {
   if (process.stdin.isTTY) {
     try {
       process.stdin.setRawMode(false);
@@ -89,11 +89,28 @@ function createReplInterface(): readline.Interface {
     input: process.stdin,
     output: process.stdout,
     completer,
+    history: [...history],
   });
 }
 
 export async function startRepl(): Promise<void> {
-  let rl: readline.Interface | null = createReplInterface();
+  let savedHistory: string[] = [];
+  let rl: readline.Interface | null = createReplInterface(savedHistory);
+
+  const closeRepl = () => {
+    if (rl) {
+      const h = (rl as any).history;
+      if (Array.isArray(h) && h.length > 0) {
+        savedHistory = [...h];
+      }
+      rl.close();
+      rl = null;
+    }
+  };
+
+  const reopenRepl = () => {
+    rl = createReplInterface(savedHistory);
+  };
 
   const printBanner = async () => {
     const theme = getTheme();
@@ -205,16 +222,13 @@ export async function startRepl(): Promise<void> {
       case 'live':
       case 'hud': {
         // Fully close readline so process.stdin is 100% available to raw keypresses
-        if (rl) {
-          rl.close();
-          rl = null;
-        }
+        closeRepl();
 
         cursor.clearScreen();
         await runLiveHUD();
 
-        // Recreate readline interface cleanly
-        rl = createReplInterface();
+        // Recreate readline interface cleanly with preserved history
+        reopenRepl();
         await printBanner();
         return true;
       }
@@ -311,13 +325,10 @@ export async function startRepl(): Promise<void> {
         }
 
         // Close readline interface so search picker has full control of stdin
-        if (rl) {
-          rl.close();
-          rl = null;
-        }
+        closeRepl();
 
         const selected = await runSearchPicker(args);
-        rl = createReplInterface();
+        reopenRepl();
 
         if (selected) {
           const isAppRunning = await isSpotifyRunning();
@@ -508,12 +519,9 @@ export async function startRepl(): Promise<void> {
         const mode = parseLyricsMode(args);
 
         if (mode === 'dynamic') {
-          if (rl) {
-            rl.close();
-            rl = null;
-          }
+          closeRepl();
           await runDynamicLyrics();
-          rl = createReplInterface();
+          reopenRepl();
           return true;
         }
 
@@ -679,10 +687,7 @@ export async function startRepl(): Promise<void> {
             `  ${theme.playing('✔')} Switched theme to ${bold(targetTheme.toUpperCase())}\n\n`
           );
         } else {
-          if (rl) {
-            rl.close();
-            rl = null;
-          }
+          closeRepl();
           const chosen = await promptSelect(
             'Select UI Theme:',
             validThemes.map((t) => ({
@@ -698,7 +703,7 @@ export async function startRepl(): Promise<void> {
               value: t,
             }))
           );
-          rl = createReplInterface();
+          reopenRepl();
           if (chosen) {
             setTheme(chosen);
             saveConfig({ theme: chosen });
@@ -721,7 +726,7 @@ export async function startRepl(): Promise<void> {
 
   while (true) {
     if (!rl) {
-      rl = createReplInterface();
+      reopenRepl();
     }
     const theme = getTheme();
     cursor.show();

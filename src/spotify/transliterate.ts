@@ -1,12 +1,20 @@
 import type { LyricsResult, LyricLine } from './types.ts';
+import { URDU_LEXICON } from './urdu-lexicon.ts';
 
 // Regex detecting any Indic Brahmi family scripts:
 // Devanagari (0900-097F), Bengali (0980-09FF), Gurmukhi (0A00-0A7F), Gujarati (0A80-0AFF),
 // Oriya (0B00-0B7F), Tamil (0B80-0BFF), Telugu (0C00-0C7F), Kannada (0C80-0CFF), Malayalam (0D00-0D7F)
 const INDIC_REGEX = /[\u0900-\u0D7F]/;
 
+// Regex detecting Urdu / Arabic / Perso-Arabic script
+const URDU_REGEX = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
+
 export function containsIndic(text: string): boolean {
   return INDIC_REGEX.test(text);
+}
+
+export function containsUrdu(text: string): boolean {
+  return URDU_REGEX.test(text);
 }
 
 // ---------------------------------------------------------------------------
@@ -795,6 +803,384 @@ function transliterateWord(word: string): string {
 }
 
 // ---------------------------------------------------------------------------
+// Urdu / Perso-Arabic / Shahmukhi mappings (Roman Urdu)
+// ---------------------------------------------------------------------------
+function normalizeUrduToken(word: string): string {
+  return word
+    .normalize('NFKC')
+    .replace(/[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640\u200B-\u200F\uFEFF]/g, '')
+    .replace(/[أإٱٲٳ]/g, 'ا')
+    .replace(/[كڪ]/g, 'ک')
+    .replace(/[يىۍېؠ]/g, 'ی')
+    .replace(/[هۀةۃە]/g, 'ہ')
+    .replace(/[ۋۆۇ]/g, 'و')
+    .replace(/ݨ/g, 'ن')
+    .replace(/ݪ/g, 'ل');
+}
+
+const URDU_SUFFIX_RULES: Array<[string, string, boolean]> = [
+  ['یوں', 'iyon', false],
+  ['یاں', 'iyaan', false],
+  ['یںگے', 'enge', false],
+  ['ینگے', 'enge', false],
+  ['یںگی', 'engi', false],
+  ['ینگی', 'engi', false],
+  ['ےگا', 'ega', false],
+  ['ےگی', 'egi', false],
+  ['گی', 'gi', false],
+  ['گے', 'ge', false],
+  ['گا', 'ga', false],
+  ['تیں', 'tein', false],
+  ['ؤں', 'on', false],
+  ['ئیں', 'yein', false],
+  ['وں', 'on', false],
+  ['یں', 'ein', false],
+  ['اں', 'aan', false],
+  ['ات', 'aat', false],
+  ['تا', 'ta', false],
+  ['تی', 'ti', false],
+  ['تے', 'te', false],
+  ['نا', 'na', false],
+  ['نی', 'ni', false],
+  ['نے', 'ne', false],
+  ['دار', 'daar', false],
+  ['گار', 'gaar', false],
+  ['کار', 'kaar', false],
+  ['ساز', 'saaz', false],
+  ['ناک', 'naak', false],
+  ['مند', 'mand', false],
+  ['پن', 'pan', false],
+  ['یا', 'ya', true],
+  ['ئی', 'yi', true],
+  ['ئے', 'ye', true],
+  ['ی', 'i', true],
+  ['ے', 'e', true],
+  ['ا', 'a', true],
+];
+
+const URDU_PREFIX_RULES: Array<[string, string]> = [
+  ['غیر', 'ghair'],
+  ['خود', 'khud'],
+  ['خوش', 'khush'],
+  ['بے', 'be'],
+  ['نا', 'na'],
+  ['بد', 'bad'],
+  ['ہم', 'hum'],
+  ['با', 'ba'],
+  ['لا', 'la'],
+];
+
+const URDU_CONSONANTS: Record<string, string> = {
+  '\u0628': 'b',
+  '\u067E': 'p',
+  '\u062A': 't',
+  '\u0679': 't',
+  '\u062B': 's',
+  '\u062C': 'j',
+  '\u0686': 'ch',
+  '\u062D': 'h',
+  '\u062E': 'kh',
+  '\u062F': 'd',
+  '\u0688': 'd',
+  '\u0630': 'z',
+  '\u0631': 'r',
+  '\u0691': 'r',
+  '\u0632': 'z',
+  '\u0698': 'zh',
+  '\u0633': 's',
+  '\u0634': 'sh',
+  '\u0635': 's',
+  '\u0636': 'z',
+  '\u0637': 't',
+  '\u0638': 'z',
+  '\u063A': 'gh',
+  '\u0641': 'f',
+  '\u0642': 'q',
+  '\u06A9': 'k',
+  '\u0643': 'k',
+  '\u06AF': 'g',
+  '\u0644': 'l',
+  '\u0645': 'm',
+  '\u0646': 'n',
+  '\u06BA': 'n',
+  '\u06C1': 'h',
+  '\u06BE': 'h',
+  '\u0647': 'h',
+  '\u06C3': 't',
+  '\u0629': 't',
+  '\u0768': 'n',
+  '\u076A': 'l',
+  '\u0759': 'd',
+  '\u06B3': 'g',
+};
+
+const URDU_ASPIRATED: Record<string, string> = {
+  '\u0628': 'bh',
+  '\u067E': 'ph',
+  '\u062A': 'th',
+  '\u0679': 'th',
+  '\u062C': 'jh',
+  '\u0686': 'chh',
+  '\u062F': 'dh',
+  '\u0688': 'dh',
+  '\u0691': 'rh',
+  '\u06A9': 'kh',
+  '\u0643': 'kh',
+  '\u06AF': 'gh',
+  '\u0644': 'lh',
+  '\u0645': 'mh',
+  '\u0646': 'nh',
+  '\u0631': 'rh',
+};
+
+const URDU_PUNCT_AND_DIGITS: Record<string, string> = {
+  '\u06D4': '.',
+  '\u060C': ',',
+  '\u061F': '?',
+  '\u061B': ';',
+  '\u066A': '%',
+  '\u06F0': '0', '\u06F1': '1', '\u06F2': '2', '\u06F3': '3', '\u06F4': '4',
+  '\u06F5': '5', '\u06F6': '6', '\u06F7': '7', '\u06F8': '8', '\u06F9': '9',
+  '\u0660': '0', '\u0661': '1', '\u0662': '2', '\u0663': '3', '\u0664': '4',
+  '\u0665': '5', '\u0666': '6', '\u0667': '7', '\u0668': '8', '\u0669': '9',
+};
+
+const URDU_DIACRITICS: Record<string, string> = {
+  '\u064E': 'a',
+  '\u0650': 'i',
+  '\u064F': 'u',
+  '\u064B': 'an',
+  '\u064D': 'in',
+  '\u064C': 'un',
+  '\u0670': 'aa',
+};
+
+function isUrduDiacritic(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return (c >= 0x064B && c <= 0x065F) || c === 0x0670 || (c >= 0x0610 && c <= 0x061A);
+}
+
+function joinStemAndSuffix(stemRoman: string, suffixRoman: string, trimTrailingVowel: boolean): string {
+  if (trimTrailingVowel && /[ae]$/.test(stemRoman) && /^[aeiou]/.test(suffixRoman)) {
+    return stemRoman.slice(0, -1) + suffixRoman;
+  }
+  if (stemRoman.endsWith('a') && suffixRoman === 'aan') {
+    return stemRoman + 'an';
+  }
+  if (stemRoman.endsWith('o') && suffixRoman === 'on') {
+    return stemRoman + 'n';
+  }
+  if (stemRoman.endsWith('i') && suffixRoman.startsWith('i')) {
+    return stemRoman + suffixRoman.slice(1);
+  }
+  return stemRoman + suffixRoman;
+}
+
+function lookupStemmedUrdu(canonical: string): string | null {
+  if (URDU_LEXICON[canonical]) return URDU_LEXICON[canonical];
+
+  // Try stripping common suffixes and matching stem in lexicon
+  for (const [suf, romSuf, trimVowel] of URDU_SUFFIX_RULES) {
+    if (canonical.length > suf.length + 1 && canonical.endsWith(suf)) {
+      const stem = canonical.slice(0, -suf.length);
+      if (URDU_LEXICON[stem]) {
+        return joinStemAndSuffix(URDU_LEXICON[stem], romSuf, trimVowel);
+      }
+      // Handle words where final ہ was dropped or converted before suffix (e.g. راستہ -> راستوں)
+      if (URDU_LEXICON[stem + 'ہ']) {
+        return joinStemAndSuffix(URDU_LEXICON[stem + 'ہ'], romSuf, true);
+      }
+      if (URDU_LEXICON[stem + 'ا']) {
+        return joinStemAndSuffix(URDU_LEXICON[stem + 'ا'], romSuf, true);
+      }
+    }
+  }
+
+  // Try stripping common prefixes
+  for (const [pre, romPre] of URDU_PREFIX_RULES) {
+    if (canonical.length > pre.length + 1 && canonical.startsWith(pre)) {
+      const rest = canonical.slice(pre.length);
+      if (URDU_LEXICON[rest]) {
+        return romPre + URDU_LEXICON[rest];
+      }
+    }
+  }
+
+  return null;
+}
+
+function transliterateUrduWord(word: string): string {
+  if (!containsUrdu(word)) return word;
+
+  const canonical = normalizeUrduToken(word);
+  const dictMatch = lookupStemmedUrdu(canonical);
+  if (dictMatch) return dictMatch;
+
+  // Phonetic & syllabification fallback for unseen words
+  const nfkc = word.normalize('NFKC');
+  const pieces: Array<{ text: string; vowel: boolean; isGolHe?: boolean }> = [];
+  const chars = [...canonical];
+  const n = chars.length;
+
+  // If word has explicit diacritics in original, prefer iterating NFKC-normalized diacritics
+  const hasExplicitDiacritics = /[\u064B-\u0652\u0670]/.test(nfkc);
+  const iterChars = hasExplicitDiacritics
+    ? [...nfkc.replace(/[\u0640\u200B-\u200F\uFEFF]/g, '')]
+    : chars;
+  const len = iterChars.length;
+
+  for (let i = 0; i < len; i++) {
+    const ch = iterChars[i];
+    const nextCh = i + 1 < len ? iterChars[i + 1] : '';
+    const isLast = i === len - 1;
+
+    if (URDU_PUNCT_AND_DIGITS[ch] !== undefined) {
+      pieces.push({ text: URDU_PUNCT_AND_DIGITS[ch], vowel: true });
+      continue;
+    }
+
+    if (ch === '\u0651') {
+      // Shadda: double previous consonant
+      const prev = pieces[pieces.length - 1];
+      if (prev && !prev.vowel && prev.text.length === 1) {
+        pieces.push({ text: prev.text, vowel: false });
+      }
+      continue;
+    }
+
+    if (URDU_DIACRITICS[ch] !== undefined) {
+      pieces.push({ text: URDU_DIACRITICS[ch], vowel: true });
+      continue;
+    }
+
+    if (isUrduDiacritic(ch)) continue;
+
+    // Aspiration digraph (Consonant + Do-Chashmi He ھ)
+    if (URDU_ASPIRATED[ch] && nextCh === '\u06BE') {
+      pieces.push({ text: URDU_ASPIRATED[ch], vowel: false });
+      i++;
+      continue;
+    }
+
+    // Alif Madda
+    if (ch === '\u0622') {
+      pieces.push({ text: 'aa', vowel: true });
+      continue;
+    }
+
+    // Alif at start or inside
+    if (ch === '\u0627') {
+      if (i === 0) {
+        if (nextCh === '\u0648') {
+          pieces.push({ text: 'o', vowel: true });
+          i++;
+        } else if (nextCh === '\u06CC') {
+          pieces.push({ text: 'e', vowel: true });
+          i++;
+        } else {
+          pieces.push({ text: 'a', vowel: true });
+        }
+      } else {
+        pieces.push({ text: 'aa', vowel: true });
+      }
+      continue;
+    }
+
+    // Ain
+    if (ch === '\u0639') {
+      if (i === 0 && nextCh !== '\u0627') {
+        pieces.push({ text: 'a', vowel: true });
+      }
+      continue;
+    }
+
+    // Wao / Waw: consonant 'w' at start OR directly before vowel ا/ی/ے, else vowel 'o'
+    if (ch === '\u0648' || ch === '\u0624') {
+      if (i === 0 || nextCh === '\u0627' || nextCh === '\u06CC' || nextCh === '\u06D2') {
+        pieces.push({ text: 'w', vowel: false });
+      } else {
+        pieces.push({ text: 'o', vowel: true });
+      }
+      continue;
+    }
+
+    // Final ی + ں
+    if (ch === '\u06CC' && nextCh === '\u06BA' && i + 1 === len - 1) {
+      const prevIsVowel = pieces.length > 0 && pieces[pieces.length - 1].vowel;
+      pieces.push({ text: prevIsVowel ? 'in' : 'ein', vowel: true });
+      i++;
+      continue;
+    }
+
+    // Choti Ye / Hamza
+    if (ch === '\u06CC' || ch === '\u0626' || ch === '\u0621') {
+      if (i === 0) {
+        pieces.push({ text: 'y', vowel: false });
+      } else if (isLast) {
+        pieces.push({ text: 'i', vowel: true });
+      } else if (nextCh === '\u0627' || nextCh === '\u0648' || nextCh === '\u06D2') {
+        pieces.push({ text: 'y', vowel: false });
+      } else {
+        pieces.push({ text: 'e', vowel: true });
+      }
+      continue;
+    }
+
+    // Bari Ye
+    if (ch === '\u06D2' || ch === '\u06D3') {
+      pieces.push({ text: 'e', vowel: true });
+      continue;
+    }
+
+    // Gol He (ہ) at word end after consonant -> silent '-a' (لمحہ -> lamha)
+    if (ch === '\u06C1') {
+      if (isLast && pieces.length > 0 && !pieces[pieces.length - 1].vowel) {
+        pieces.push({ text: 'a', vowel: true });
+      } else {
+        pieces.push({ text: 'h', vowel: false, isGolHe: true });
+      }
+      continue;
+    }
+
+    if (URDU_CONSONANTS[ch] !== undefined) {
+      pieces.push({ text: URDU_CONSONANTS[ch], vowel: false });
+      continue;
+    }
+
+    pieces.push({ text: ch, vowel: true });
+  }
+
+  // Insert short vowel 'a' where omitted:
+  // 1. After first consonant if followed immediately by Gol He ہ (e.g., کہانی -> kahani, بہار -> bahaar)
+  // 2. If word starts with two bare consonants (e.g., رہنے -> rahne, سفر -> safar)
+  // 3. Inside consonant clusters where 3+ consonants appear without a vowel (CVC-CV)
+  for (let p = 0; p < pieces.length - 1; p++) {
+    const cur = pieces[p];
+    const nxt = pieces[p + 1];
+    if (!cur.vowel && !nxt.vowel) {
+      if (nxt.isGolHe || p === 0) {
+        pieces.splice(p + 1, 0, { text: 'a', vowel: true });
+        p++;
+      } else if (p + 2 < pieces.length && !pieces[p + 2].vowel && nxt.text !== 'n') {
+        pieces.splice(p + 2, 0, { text: 'a', vowel: true });
+        p += 2;
+      }
+    }
+  }
+
+  return pieces.map((p) => p.text).join('');
+}
+
+export function transliterateUrdu(text: string): string {
+  if (!containsUrdu(text)) return text;
+
+  const tokens = text.split(/([\s,.\-?!;:–—'"()[\]{}،۔؟؛]+)/);
+  const out = tokens.map((token) => transliterateUrduWord(token)).join('');
+
+  return out.replace(/^([^a-zA-Z]*)([a-z])/, (_, prefix, first) => prefix + first.toUpperCase());
+}
+
+// ---------------------------------------------------------------------------
 // Line-level transliteration
 // ---------------------------------------------------------------------------
 export function transliterateIndic(text: string): string {
@@ -808,20 +1194,31 @@ export function transliterateIndic(text: string): string {
   return out.replace(/^([^a-zA-Z]*)([a-z])/, (_, prefix, first) => prefix + first.toUpperCase());
 }
 
+export function transliterateText(text: string): string {
+  let out = text;
+  if (containsIndic(out)) {
+    out = transliterateIndic(out);
+  }
+  if (containsUrdu(out)) {
+    out = transliterateUrdu(out);
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // LyricsResult-level transliteration
 // ---------------------------------------------------------------------------
 export function transliterateLyrics(lyrics: LyricsResult): LyricsResult {
-  let hasIndicAnywhere = false;
+  let needsTransliteration = false;
 
   for (const line of lyrics.lines) {
-    if (containsIndic(line.text)) {
-      hasIndicAnywhere = true;
+    if (containsIndic(line.text) || containsUrdu(line.text)) {
+      needsTransliteration = true;
       break;
     }
   }
 
-  if (!hasIndicAnywhere) {
+  if (!needsTransliteration) {
     return lyrics;
   }
 
@@ -829,7 +1226,7 @@ export function transliterateLyrics(lyrics: LyricsResult): LyricsResult {
     return {
       timeSec: line.timeSec,
       timeFormatted: line.timeFormatted,
-      text: transliterateIndic(line.text),
+      text: transliterateText(line.text),
     };
   });
 
