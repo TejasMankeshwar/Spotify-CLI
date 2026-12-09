@@ -22,5 +22,8 @@
     "music-player"
   ],
   "author": "Tejas Mankeshwar",
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^26.6.11"
+  }
 }

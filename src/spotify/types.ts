@@ -39,6 +39,7 @@ export interface LyricsResult {
   trackName: string;
   artistName: string;
   synced: boolean;
+  source?: string;
   lines: LyricLine[];
   transliterated?: boolean;
 }

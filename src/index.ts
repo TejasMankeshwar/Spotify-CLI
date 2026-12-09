@@ -2,6 +2,7 @@
 
 import { loadConfig, saveConfig } from './config.ts';
 import { setTheme, getTheme, listThemes, type ThemeName } from './theme.ts';
+import type { TrackInfo } from './spotify/types.ts';
 import {
   getTrackInfo,
   play,

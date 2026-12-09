@@ -48,6 +48,7 @@ import { runSearchPicker } from './ui/search-picker.ts';
 import { promptSelect } from './ui/selector.ts';
 import { bold, dim, cursor } from './ui/ansi.ts';
 import { saveConfig } from './config.ts';
+import type { TrackInfo } from './spotify/types.ts';
 
 const SLASH_COMMANDS = [
   '/play',
@@ -698,6 +699,7 @@ export async function startRepl(): Promise<void> {
         process.stdout.write(`\n  ${theme.primary(theme.symbol)} ${bold(theme.heading('Spotify API Configuration (Developer Credentials)'))}\n`);
         process.stdout.write(`  ${theme.muted('Get free credentials at:')} ${theme.primary('https://developer.spotify.com/dashboard')}\n\n`);
 
+        if (!rl) return true;
         const clientId = await rl.question(`  Client ID (leave blank to keep current): `);
         const clientSecret = await rl.question(`  Client Secret (leave blank to keep current): `);
 
@@ -753,10 +755,11 @@ export async function startRepl(): Promise<void> {
           );
           reopenRepl();
           if (chosen) {
-            setTheme(chosen);
-            saveConfig({ theme: chosen });
+            const themeName = chosen as ThemeName;
+            setTheme(themeName);
+            saveConfig({ theme: themeName });
             process.stdout.write(
-              `  ${getTheme().playing('✔')} Theme updated to ${bold(chosen.toUpperCase())}\n\n`
+              `  ${getTheme().playing('✔')} Theme updated to ${bold(themeName.toUpperCase())}\n\n`
             );
           }
         }

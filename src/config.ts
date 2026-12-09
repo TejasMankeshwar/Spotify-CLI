@@ -131,8 +131,9 @@ export function loadConfig(): UserConfig {
     const filePath = getWritableDataFile('config.json', CONFIG_FILE);
     if (fs.existsSync(filePath)) {
       const data = fs.readFileSync(filePath, 'utf-8');
-      inMemoryConfig = { ...DEFAULT_CONFIG, ...JSON.parse(data) };
-      return inMemoryConfig;
+      const loaded: UserConfig = { ...DEFAULT_CONFIG, ...JSON.parse(data) };
+      inMemoryConfig = loaded;
+      return loaded;
     }
   } catch {}
   return inMemoryConfig ? { ...inMemoryConfig } : { ...DEFAULT_CONFIG };
