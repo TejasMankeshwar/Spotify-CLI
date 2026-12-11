@@ -14,6 +14,7 @@ import { containsIndic, containsUrdu, transliterateIndic, transliterateUrdu, tra
 import { getDaemonStatus, isLibrespotInstalled, startLibrespotDaemon } from '../src/spotify/daemon.ts';
 import { getActivePlaybackEngine, isHeadlessReady, play, playUriDetailed, playSearch, getStandaloneStatus, isStandaloneSupported, getHeadlessMode, setHeadlessMode } from '../src/spotify/player.ts';
 import { formatMs, webPlayDetailed } from '../src/spotify/web-player.ts';
+import { parseMediaBridgeCommand } from '../src/spotify/media-bridge.ts';
 import {
   toPerceptualGain,
   isNaturalTrackEnd,
@@ -27,7 +28,7 @@ import {
 import type { TrackInfo, LyricsResult, LyricLine } from '../src/spotify/types.ts';
 
 const mockTrack: TrackInfo = {
-  id: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+  id: 'spotify:track:2OBofMJx94NryV2SK8p8Zf',
   name: 'Bohemian Rhapsody - Remastered 2011',
   artist: 'Queen',
   album: 'A Night At The Opera (Deluxe Edition)',
@@ -40,7 +41,7 @@ const mockTrack: TrackInfo = {
   state: 'playing',
   isRepeating: false,
   isShuffling: true,
-  spotifyUrl: 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT',
+  spotifyUrl: 'https://open.spotify.com/track/2OBofMJx94NryV2SK8p8Zf',
 };
 
 test('Progress bar renders correct width and components', () => {
@@ -370,8 +371,9 @@ test('librespot daemon requires credentials or access token to stream headlessly
   assert.ok(typeof res.message === 'string');
 });
 
-test('webPlayDetailed returns structured diagnostic error when unauthenticated', async () => {
-  const res = await webPlayDetailed('spotify:track:4cOdK2wGLETKBW3PvgPWqT');
+test('webPlayDetailed accepts a track URI and returns a structured result', async () => {
+  // Dildaara (Stand By Me) — Vishal-Shekhar, Shafqat Amanat Ali, Kumaar
+  const res = await webPlayDetailed('spotify:track:6ZoCBDOB308GqUdt2AJrV2');
   assert.equal(typeof res.success, 'boolean');
   if (!res.success) {
     assert.ok(typeof res.error === 'string');
@@ -381,7 +383,7 @@ test('webPlayDetailed returns structured diagnostic error when unauthenticated',
 
 test('playUriDetailed propagates structured error when headless is not ready', async () => {
   if (!isHeadlessReady()) {
-    const res = await playUriDetailed('spotify:track:4cOdK2wGLETKBW3PvgPWqT');
+    const res = await playUriDetailed('spotify:track:6ZoCBDOB308GqUdt2AJrV2');
     assert.equal(res.success, false);
     assert.ok(res.error && res.error.includes('Headless mode requires'));
   }
@@ -642,6 +644,54 @@ test('PlaybackSession retains playlist context and queue across applescript trac
   const col = parseSpotifyContextUri('spotify:user:tejas:collection');
   assert.equal(col?.kind, 'collection');
 
+  const safarnama = selectBestYouTubeCandidate(
+    [
+      {
+        id: 'oeg2UDKGTxA',
+        title: 'Lucky Ali - Kitni Haseen Zindagi | Farmhouse Frames S1 | 2025',
+        channel: 'Lucky Ali',
+        durationSec: 275,
+      },
+      {
+        id: 'safarnama_ok',
+        title: 'Safarnama FULL AUDIO Song | Tamasha | Ranbir Kapoor | T-Series',
+        channel: 'T-Series',
+        durationSec: 252,
+      },
+    ],
+    'Safarnama',
+    'Lucky Ali',
+    250_000
+  );
+  assert.equal(safarnama?.id, 'safarnama_ok');
+
+  const kesariya = selectBestYouTubeCandidate(
+    [
+      {
+        id: 'mv_short',
+        title: 'Kesariya - Brahmāstra | Pritam | Arijit Singh | 4K Music Video',
+        channel: 'Sony Music India',
+        durationSec: 173,
+      },
+      {
+        id: 'film_ver',
+        title: 'Kesariya (Film Version) | Brahmāstra | Pritam | Arijit',
+        channel: 'Pritam',
+        durationSec: 286,
+      },
+      {
+        id: 'orig_audio',
+        title: 'Kesariya (Audio) | Brahmāstra | Pritam | Arijit Singh',
+        channel: 'Sony Music India',
+        durationSec: 268,
+      },
+    ],
+    'Kesariya',
+    'Pritam',
+    268_165
+  );
+  assert.equal(kesariya?.id, 'orig_audio');
+
   if (original) {
     saveLastSession(original);
   }
@@ -669,6 +719,20 @@ test('stepQueueIndex returns to exact previous track on backward navigation even
 
   // Backward with empty history steps sequentially instead of randomly
   assert.equal(stepQueueIndex(5, 0, -1, true, [], []), 4);
+});
+
+test('parseMediaBridgeCommand validates AirPods and macOS MediaRemote trigger messages', () => {
+  assert.deepEqual(parseMediaBridgeCommand('{"cmd":"toggle"}'), { cmd: 'toggle' });
+  assert.deepEqual(parseMediaBridgeCommand('{"cmd":"play"}'), { cmd: 'play' });
+  assert.deepEqual(parseMediaBridgeCommand('{"cmd":"pause"}'), { cmd: 'pause' });
+  assert.deepEqual(parseMediaBridgeCommand('{"cmd":"next"}'), { cmd: 'next' });
+  assert.deepEqual(parseMediaBridgeCommand('{"cmd":"prev"}'), { cmd: 'prev' });
+  assert.deepEqual(parseMediaBridgeCommand('{"cmd":"seek","positionSec":42.5}'), {
+    cmd: 'seek',
+    positionSec: 42.5,
+  });
+  assert.equal(parseMediaBridgeCommand('invalid json'), null);
+  assert.equal(parseMediaBridgeCommand('{"cmd":"unknown"}'), null);
 });
 
 

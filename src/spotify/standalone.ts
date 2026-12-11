@@ -171,6 +171,23 @@ export interface StandaloneDaemonInfo {
   pid: number;
   port: number;
   token: string;
+  version?: string;
+}
+
+export function getStandaloneWorkerVersion(): string {
+  try {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const files = ['standalone-worker.ts', 'standalone.ts', 'media-bridge.ts'];
+    return files
+      .map((f) => {
+        const p = path.join(dir, f);
+        const st = fs.existsSync(p) ? fs.statSync(p) : null;
+        return st ? `${f}:${Math.floor(st.mtimeMs)}:${st.size}` : f;
+      })
+      .join('|');
+  } catch {
+    return '1';
+  }
 }
 
 export interface StandaloneStatus {
@@ -187,7 +204,7 @@ interface CachedStream {
   v?: number;
 }
 
-const STREAM_CACHE_VERSION = 2;
+const STREAM_CACHE_VERSION = 3;
 
 export function getStandaloneDir(): string {
   const dir = path.join(getConfigDir(), 'standalone');
@@ -428,6 +445,12 @@ function containsWholeWord(haystack: string, word: string): boolean {
 }
 
 const PENALTY_MODIFIERS = [
+  'film version',
+  'sped up',
+  'nightcore',
+  'reprise',
+  'female',
+  'male version',
   'cover',
   'slowed',
   'reverb',
@@ -444,8 +467,18 @@ const PENALTY_MODIFIERS = [
   'remix',
   'mashup',
   'unplugged',
+  'acoustic',
   'live',
+  'ringtone',
+  'status',
 ];
+
+function containsPhraseOrWord(haystack: string, phrase: string): boolean {
+  if (phrase.includes(' ')) {
+    return haystack.includes(phrase);
+  }
+  return containsWholeWord(haystack, phrase);
+}
 
 export function selectBestYouTubeCandidate(
   candidates: YouTubeCandidate[],
@@ -473,13 +506,16 @@ export function selectBestYouTubeCandidate(
     const cChannel = `${cand.channel || ''} ${cand.uploader || ''}`.toLowerCase();
     let score = 0;
 
-    // 1. Title overlap
+    // 1. Mandatory title overlap (never pick an artist's unrelated song over exact title)
     if (titleTokens.length > 0) {
       const matched = titleTokens.filter((w) => containsWholeWord(cTitle, w)).length;
-      score += (matched / titleTokens.length) * 40;
+      const ratio = matched / titleTokens.length;
+      if (ratio === 0) score -= 300;
+      else if (ratio < 0.5) score -= 100;
+      score += ratio * 65;
     }
     if (cleanTitle.length >= 3 && cTitle.includes(cleanTitle.toLowerCase())) {
-      score += 25;
+      score += 35;
     }
 
     // 2. Artist verification against both channel/uploader and title
@@ -491,37 +527,51 @@ export function selectBestYouTubeCandidate(
       const titleArtistHits = artistTokens.filter((w) => containsWholeWord(cTitle, w)).length;
       const channelArtistHits = artistTokens.filter((w) => containsWholeWord(cChannel, w)).length;
 
-      if (channelFullMatch) score += 120;
-      else if (channelArtistHits > 0) score += (channelArtistHits / artistTokens.length) * 90;
+      if (channelFullMatch) score += 110;
+      else if (channelArtistHits > 0) score += (channelArtistHits / artistTokens.length) * 80;
 
-      if (titleArtistHits > 0) score += (titleArtistHits / artistTokens.length) * 80;
+      if (titleArtistHits > 0) score += (titleArtistHits / artistTokens.length) * 75;
 
       if (!channelFullMatch && channelArtistHits === 0 && titleArtistHits === 0) {
-        score -= 90;
+        score -= 85;
       }
     }
 
-    // 3. Duration consistency
+    // 3. Tight duration consistency
     if (expectedSec > 0 && cand.durationSec > 0) {
       const diff = Math.abs(cand.durationSec - expectedSec);
-      if (cand.durationSec < 30 && expectedSec > 60) score -= 200;
+      if (cand.durationSec < 30 && expectedSec > 60) score -= 220;
       else if (cand.durationSec > expectedSec * 1.8 && cand.durationSec > 600) score -= 150;
-      else if (diff <= 4) score += 45;
-      else if (diff <= 10) score += 25;
-      else if (diff <= 20) score += 10;
-      else if (diff > 45) score -= 35;
+      else if (diff <= 3) score += 65;
+      else if (diff <= 8) score += 35;
+      else if (diff <= 15) score += 15;
+      else if (diff > 60) score -= 120;
+      else if (diff > 25) score -= 60;
     }
 
-    // 4. Penalize unwanted covers/remixes/episodes unless requested
+    // 4. Penalize alternate versions, covers, remixes, and clips unless requested
     for (const mod of PENALTY_MODIFIERS) {
-      if (!queryCombinedLower.includes(mod) && containsWholeWord(cTitle, mod)) {
-        score -= 65;
+      if (!queryCombinedLower.includes(mod) && containsPhraseOrWord(cTitle, mod)) {
+        score -= 80;
       }
     }
+    if (
+      !/\b(feat|ft)\b/i.test(queryCombinedLower) &&
+      /\b(feat|ft)\./i.test(cTitle)
+    ) {
+      score -= 45;
+    }
 
-    // 5. Prefer Topic / official audio or video uploads over random lyric reuploads
-    if (cChannel.includes('- topic') || cTitle.includes('official audio') || cTitle.includes('official music video')) {
-      score += 15;
+    // 5. Prefer studio audio / Topic uploads over music videos (which often add intro dialogue/skits)
+    if (
+      cChannel.includes('- topic') ||
+      cTitle.includes('official audio') ||
+      cTitle.includes('full audio') ||
+      cTitle.includes('audio song')
+    ) {
+      score += 30;
+    } else if (cTitle.includes('music video') || cTitle.includes('video song')) {
+      score -= 12;
     }
 
     if (score > bestScore) {
@@ -539,6 +589,7 @@ async function fetchYouTubeSearchCandidates(searchQuery: string): Promise<YouTub
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+        Cookie: 'CONSENT=YES+cb; SOCS=CAI',
       },
       signal: AbortSignal.timeout(4000),
     });
@@ -652,7 +703,19 @@ export async function resolveAudioStream(
   try {
     let result: { streamUrl: string; durationMs: number } | null = null;
 
-    let candidates = await fetchYouTubeSearchCandidates(baseQuery);
+    const audioQuery = artist ? `${cleanTitle} ${artist} official audio` : `${cleanTitle} official audio`;
+    const [artistCands, audioCands] = await Promise.all([
+      fetchYouTubeSearchCandidates(baseQuery),
+      fetchYouTubeSearchCandidates(audioQuery),
+    ]);
+    const seenIds = new Set<string>();
+    let candidates: YouTubeCandidate[] = [];
+    for (const c of [...audioCands, ...artistCands]) {
+      if (c.id && !seenIds.has(c.id)) {
+        seenIds.add(c.id);
+        candidates.push(c);
+      }
+    }
     if (candidates.length === 0) {
       candidates = await searchFlatViaYtDlp(`ytsearch5:${baseQuery}`);
     }
@@ -728,7 +791,8 @@ export function killOrphanedStandalonePlayers(excludeWorkerPid?: number): void {
       if (!Number.isFinite(pid) || pid <= 0 || pid === process.pid || pid === excludeWorkerPid) continue;
       const isWorker = cmd.includes('standalone-worker.ts');
       const isCliFfplay = cmd.includes('ffplay') && cmd.includes('loudnorm=I=-14:TP=-1.5:LRA=11');
-      if (isWorker || isCliFfplay) {
+      const isMediaBridge = cmd.includes('spotify-cli-media');
+      if (isWorker || isCliFfplay || isMediaBridge) {
         try {
           process.kill(pid, 'SIGCONT');
         } catch {}
@@ -742,9 +806,12 @@ export function killOrphanedStandalonePlayers(excludeWorkerPid?: number): void {
 
 export async function ensureStandaloneDaemon(): Promise<StandaloneDaemonInfo | null> {
   const existing = readDaemonInfo();
-  if (existing) {
+  const expectedVer = getStandaloneWorkerVersion();
+  if (existing && existing.version === expectedVer) {
     const ping = await daemonRequest(existing, 'GET', '/state', undefined, 1500);
     if (ping.ok) return existing;
+  } else if (existing) {
+    await stopStandaloneDaemon();
   }
 
   if (!isStandaloneSupported()) {

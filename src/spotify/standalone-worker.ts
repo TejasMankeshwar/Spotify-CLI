@@ -13,6 +13,7 @@ import {
   buildFfplayArgs,
   isNaturalTrackEnd,
   stepQueueIndex,
+  getStandaloneWorkerVersion,
   killOrphanedStandalonePlayers,
   acquireHandoffLock,
   releaseHandoffLock,
@@ -25,6 +26,7 @@ import {
   handoffToSpotifyApp,
 } from './applescript.ts';
 import { resolveSpotifyUri } from './search.ts';
+import { MacMediaBridge, ensureMediaBridgeBinary, type MediaBridgeCommand } from './media-bridge.ts';
 import { saveLastSession, loadConfig, saveConfig, getHeadlessMode, type RepeatMode } from '../config.ts';
 import type { PlayerState, TrackInfo } from './types.ts';
 
@@ -50,6 +52,53 @@ let volume = typeof cfgInit.volume === 'number' ? Math.max(0, Math.min(100, cfgI
 let isShuffling = Boolean(cfgInit.isShuffling);
 let isRepeating = Boolean(cfgInit.isRepeating);
 let repeatMode: RepeatMode = cfgInit.repeatMode || (isRepeating ? 'context' : 'off');
+
+function syncMediaBridge(): void {
+  if (!currentTrack || playerState === 'stopped' || watcherStopped || isHandingOff) {
+    mediaBridge.update({ state: 'stopped' }).catch(() => {});
+    return;
+  }
+  mediaBridge
+    .update({
+      state: playerState === 'playing' ? 'playing' : 'paused',
+      title: currentTrack.name,
+      artist: currentTrack.artist,
+      album: currentTrack.album,
+      durationSec: currentTrack.durationMs > 0 ? currentTrack.durationMs / 1000 : 0,
+      positionSec: getCurrentPositionMs() / 1000,
+    })
+    .catch(() => {});
+}
+
+const handleMediaBridgeCommand = async (action: MediaBridgeCommand): Promise<void> => {
+  if (watcherStopped || isHandingOff) return;
+  switch (action.cmd) {
+    case 'toggle':
+      await toggleCurrentTrack();
+      break;
+    case 'play':
+      if (playerState !== 'playing' && currentTrack) {
+        await resumeCurrentTrack();
+      }
+      break;
+    case 'pause':
+      pauseCurrentTrack();
+      break;
+    case 'next':
+      await advanceQueue(1);
+      break;
+    case 'prev':
+      await previousTrack();
+      break;
+    case 'seek':
+      await seekToPositionSec(action.positionSec);
+      break;
+  }
+};
+
+const mediaBridge = new MacMediaBridge((action) => {
+  handleMediaBridgeCommand(action).catch(() => {});
+});
 
 function getCurrentPositionMs(): number {
   if (!currentTrack) return 0;
@@ -165,6 +214,7 @@ async function startFfplayAt(
   playerState = 'playing';
   startedAtMs = spawnedAtMs;
   persistSession();
+  syncMediaBridge();
 
   // Pre-warm next track's stream URL in background for instant skipping
   if (queue.length > 1) {
@@ -217,6 +267,7 @@ async function startFfplayAt(
         basePosMs = 0;
         startedAtMs = 0;
         persistSession();
+        syncMediaBridge();
       }
       return;
     }
@@ -260,9 +311,89 @@ async function startFfplayAt(
     basePosMs = exitedAtMs;
     startedAtMs = 0;
     persistSession();
+    syncMediaBridge();
   });
 
   return true;
+}
+
+function pauseCurrentTrack(): void {
+  ++playbackGeneration;
+  if (playerState === 'playing') {
+    basePosMs = getCurrentPositionMs();
+    startedAtMs = 0;
+    playerState = 'paused';
+    if (ffplayChild) {
+      try {
+        ffplayChild.kill('SIGSTOP');
+      } catch {}
+    }
+    persistSession();
+    syncMediaBridge();
+  }
+}
+
+async function resumeCurrentTrack(requestedVolume?: unknown): Promise<boolean> {
+  const nextVol =
+    typeof requestedVolume === 'number'
+      ? Math.max(0, Math.min(100, Math.round(requestedVolume)))
+      : (() => {
+          const latestCfg = loadConfig();
+          return typeof latestCfg.volume === 'number' && !latestCfg.volumeDirtyForApp
+            ? Math.max(0, Math.min(100, Math.round(latestCfg.volume)))
+            : volume;
+        })();
+  const volumeChanged = nextVol !== volume;
+  volume = nextVol;
+
+  if (ffplayChild && playerState === 'paused' && !volumeChanged) {
+    try {
+      ffplayChild.kill('SIGCONT');
+      playerState = 'playing';
+      startedAtMs = Date.now();
+      persistSession();
+      syncMediaBridge();
+      return true;
+    } catch {}
+  }
+  return startFfplayAt(basePosMs);
+}
+
+async function toggleCurrentTrack(): Promise<boolean> {
+  if (playerState === 'playing') {
+    pauseCurrentTrack();
+    return true;
+  }
+  if (currentTrack) {
+    return resumeCurrentTrack();
+  }
+  return false;
+}
+
+async function seekToPositionSec(targetSec: number): Promise<void> {
+  const clampedSec = Math.max(0, Number(targetSec) || 0);
+  const targetMs = clampedSec * 1000;
+  const clampedMs =
+    currentTrack && currentTrack.durationMs > 0
+      ? Math.min(currentTrack.durationMs, targetMs)
+      : targetMs;
+
+  if (playerState === 'playing') {
+    await startFfplayAt(clampedMs);
+  } else {
+    killFfplay();
+    basePosMs = clampedMs;
+    startedAtMs = 0;
+    persistSession();
+    syncMediaBridge();
+  }
+}
+
+async function previousTrack(): Promise<boolean> {
+  if (getCurrentPositionMs() > 3500 && currentTrack) {
+    return startFfplayAt(0);
+  }
+  return advanceQueue(-1);
 }
 
 async function advanceQueue(delta: number): Promise<boolean> {
@@ -380,45 +511,9 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && url === '/pause') {
-    ++playbackGeneration;
-    if (playerState === 'playing') {
-      basePosMs = getCurrentPositionMs();
-      startedAtMs = 0;
-      playerState = 'paused';
-      if (ffplayChild) {
-        try {
-          ffplayChild.kill('SIGSTOP');
-        } catch {}
-      }
-      persistSession();
-    }
+    pauseCurrentTrack();
     return sendJson(res, 200, { success: true, track: buildTrackInfo() });
   }
-
-  const resumeCurrentTrack = async (requestedVolume?: unknown): Promise<boolean> => {
-    const nextVol =
-      typeof requestedVolume === 'number'
-        ? Math.max(0, Math.min(100, Math.round(requestedVolume)))
-        : (() => {
-            const latestCfg = loadConfig();
-            return typeof latestCfg.volume === 'number' && !latestCfg.volumeDirtyForApp
-              ? Math.max(0, Math.min(100, Math.round(latestCfg.volume)))
-              : volume;
-          })();
-    const volumeChanged = nextVol !== volume;
-    volume = nextVol;
-
-    if (ffplayChild && playerState === 'paused' && !volumeChanged) {
-      try {
-        ffplayChild.kill('SIGCONT');
-        playerState = 'playing';
-        startedAtMs = Date.now();
-        persistSession();
-        return true;
-      } catch {}
-    }
-    return startFfplayAt(basePosMs);
-  };
 
   if (req.method === 'POST' && url === '/resume') {
     const body = await readJsonBody(req);
@@ -433,20 +528,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && url === '/toggle') {
-    if (playerState === 'playing') {
-      basePosMs = getCurrentPositionMs();
-      startedAtMs = 0;
-      playerState = 'paused';
-      if (ffplayChild) {
-        try {
-          ffplayChild.kill('SIGSTOP');
-        } catch {}
-      }
-      persistSession();
-      return sendJson(res, 200, { success: true, track: buildTrackInfo() });
-    }
-    if (currentTrack) {
-      const ok = await resumeCurrentTrack();
+    if (playerState === 'playing' || currentTrack) {
+      const ok = await toggleCurrentTrack();
       return sendJson(res, ok ? 200 : 500, { success: ok, track: buildTrackInfo() });
     }
     return sendJson(res, 404, { success: false });
@@ -454,21 +537,7 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'POST' && url === '/seek') {
     const body = await readJsonBody(req);
-    const targetSec = Math.max(0, Number(body.positionSec) || 0);
-    const targetMs = targetSec * 1000;
-    const clampedMs =
-      currentTrack && currentTrack.durationMs > 0
-        ? Math.min(currentTrack.durationMs, targetMs)
-        : targetMs;
-
-    if (playerState === 'playing') {
-      await startFfplayAt(clampedMs);
-    } else {
-      killFfplay();
-      basePosMs = clampedMs;
-      startedAtMs = 0;
-      persistSession();
-    }
+    await seekToPositionSec(Number(body.positionSec) || 0);
     return sendJson(res, 200, { success: true, track: buildTrackInfo() });
   }
 
@@ -500,11 +569,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && url === '/previous') {
-    if (getCurrentPositionMs() > 3500 && currentTrack) {
-      const ok = await startFfplayAt(0);
-      return sendJson(res, ok ? 200 : 400, { success: ok, track: buildTrackInfo() });
-    }
-    const ok = await advanceQueue(-1);
+    const ok = await previousTrack();
     return sendJson(res, ok ? 200 : 400, { success: ok, track: buildTrackInfo() });
   }
 
@@ -586,7 +651,8 @@ async function checkSpotifyAndHandoff(): Promise<void> {
     const handoffPosSec = Math.floor(getCurrentPositionMs() / 1000);
     const cfg = loadConfig();
 
-    // Immediately silence ffplay so two tracks cannot play together
+    // Immediately silence ffplay and release Now Playing focus before Spotify.app takes over
+    mediaBridge.stop();
     killFfplay();
 
     try {
@@ -638,6 +704,7 @@ function cleanup(skipSessionPersist = false) {
     clearTimeout(watcherTimer);
     watcherTimer = null;
   }
+  mediaBridge.stop();
   if (!skipSessionPersist) {
     persistSession();
   }
@@ -661,8 +728,9 @@ server.listen(0, '127.0.0.1', () => {
   if (addr && typeof addr === 'object') {
     fs.writeFileSync(
       daemonInfoFile,
-      JSON.stringify({ pid: process.pid, port: addr.port, token }),
+      JSON.stringify({ pid: process.pid, port: addr.port, token, version: getStandaloneWorkerVersion() }),
       'utf8'
     );
   }
+  ensureMediaBridgeBinary().catch(() => {});
 });
