@@ -388,67 +388,89 @@ export async function resolveSpotifyUri(title: string, artist = '', isrc?: strin
 }
 
 export interface SpotifyContextRef {
-  kind: 'playlist' | 'album';
+  kind: 'playlist' | 'album' | 'collection';
   id: string;
   uri: string;
 }
 
 export function parseSpotifyContextUri(input: string): SpotifyContextRef | null {
-  const m = input
-    .trim()
-    .match(/(?:spotify:(playlist|album):|open\.spotify\.com\/(playlist|album)\/)([a-zA-Z0-9]+)/i);
+  const trimmed = input.trim();
+  const collectionMatch = trimmed.match(/^spotify:user:([^:]+):collection(?::tracks)?$/i);
+  if (collectionMatch || trimmed.toLowerCase() === 'spotify:collection') {
+    return {
+      kind: 'collection',
+      id: 'me',
+      uri: trimmed,
+    };
+  }
+  const m = trimmed.match(/(?:spotify:(playlist|album):|open\.spotify\.com\/(playlist|album)\/)([a-zA-Z0-9]+)/i);
   if (!m) return null;
   const kind = (m[1] || m[2]).toLowerCase() as 'playlist' | 'album';
   const id = m[3];
   return { kind, id, uri: `spotify:${kind}:${id}` };
 }
 
+function mapSpotifyApiTrackItems(rawItems: any[], fallbackAlbum = ''): SearchResultItem[] {
+  return rawItems
+    .filter((t: any) => t && t.name)
+    .map((t: any) => ({
+      id: t.id || t.uri || t.name,
+      name: t.name,
+      artist: (t.artists || []).map((a: any) => a.name).join(', ') || 'Unknown Artist',
+      album: t.album?.name || fallbackAlbum,
+      durationMs: t.duration_ms || 0,
+      durationFormatted: formatTime((t.duration_ms || 0) / 1000),
+      uri: t.uri || (t.id ? `spotify:track:${t.id}` : ''),
+      source: 'spotify' as const,
+    }));
+}
+
 /**
- * Resolves tracks from a Spotify playlist or album URI/URL (via Web API when authorized,
- * or Spotify's public embed metadata otherwise) for headless queue playback.
+ * Resolves tracks from a Spotify playlist, album, or Liked Songs collection URI/URL
+ * (via Web API when authorized, or Spotify's public embed metadata otherwise) for headless queue playback.
  */
 export async function resolveSpotifyContextTracks(
   input: string
-): Promise<{ kind: 'playlist' | 'album'; uri: string; tracks: SearchResultItem[] } | null> {
+): Promise<{ kind: 'playlist' | 'album' | 'collection'; uri: string; tracks: SearchResultItem[] } | null> {
   const ctx = parseSpotifyContextUri(input);
   if (!ctx) return null;
 
   try {
-    const token = (await getSpotifyApiToken()) || (await getValidUserToken());
+    const token = (await getValidUserToken()) || (await getSpotifyApiToken());
     if (token) {
-      const apiUrl =
-        ctx.kind === 'playlist'
-          ? `https://api.spotify.com/v1/playlists/${ctx.id}/tracks?limit=100`
-          : `https://api.spotify.com/v1/albums/${ctx.id}`;
-      const res = await fetch(apiUrl, {
-        headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(4000),
-      });
-      if (res.ok) {
+      const apiUrls =
+        ctx.kind === 'collection'
+          ? ['https://api.spotify.com/v1/me/tracks?limit=50']
+          : ctx.kind === 'playlist'
+          ? [
+              `https://api.spotify.com/v1/playlists/${ctx.id}/tracks?limit=100`,
+              `https://api.spotify.com/v1/playlists/${ctx.id}/items?limit=100`,
+            ]
+          : [`https://api.spotify.com/v1/albums/${ctx.id}`];
+
+      for (const apiUrl of apiUrls) {
+        const res = await fetch(apiUrl, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!res.ok) continue;
         const data: any = await res.json();
         const rawItems: any[] =
-          ctx.kind === 'playlist'
-            ? (data.items || []).map((it: any) => it?.track).filter(Boolean)
-            : (data.tracks?.items || []);
+          ctx.kind === 'album'
+            ? data.tracks?.items || []
+            : (data.items || []).map((it: any) => it?.track || it?.item).filter(Boolean);
         const albumName = ctx.kind === 'album' ? data.name || 'Album' : '';
-        const tracks: SearchResultItem[] = rawItems
-          .filter((t: any) => t && t.name)
-          .map((t: any) => ({
-            id: t.id || t.uri || t.name,
-            name: t.name,
-            artist: (t.artists || []).map((a: any) => a.name).join(', ') || 'Unknown Artist',
-            album: t.album?.name || albumName,
-            durationMs: t.duration_ms || 0,
-            durationFormatted: formatTime((t.duration_ms || 0) / 1000),
-            uri: t.uri || (t.id ? `spotify:track:${t.id}` : ''),
-            source: 'spotify' as const,
-          }));
+        const tracks = mapSpotifyApiTrackItems(rawItems, albumName);
         if (tracks.length > 0) {
           return { kind: ctx.kind, uri: ctx.uri, tracks };
         }
       }
     }
   } catch {}
+
+  if (ctx.kind === 'collection') {
+    return null;
+  }
 
   try {
     const res = await fetch(`https://open.spotify.com/embed/${ctx.kind}/${ctx.id}`, {

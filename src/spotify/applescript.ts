@@ -210,12 +210,15 @@ end tell
         });
       }
       const cfg = loadConfig();
-      if (!cfg.volumeDirtyForApp) {
+      if (!cfg.volumeDirtyForApp && !cfg.settingsDirtyForApp) {
         saveConfig({
           volume,
           isShuffling,
           isRepeating,
+          repeatMode: isRepeating ? (cfg.repeatMode === 'track' ? 'track' : 'context') : 'off',
         });
+      } else if (!cfg.volumeDirtyForApp) {
+        saveConfig({ volume });
       }
     }
 

@@ -4,6 +4,16 @@ import os from 'node:os';
 import type { ThemeName } from './theme.ts';
 
 export type HeadlessMode = 'total' | 'pseudo';
+export type RepeatMode = 'off' | 'context' | 'track';
+
+export interface SessionQueueItem {
+  id: string;
+  name: string;
+  artist: string;
+  album: string;
+  durationMs: number;
+  contextUri?: string;
+}
 
 export interface UserConfig {
   theme: ThemeName;
@@ -14,6 +24,7 @@ export interface UserConfig {
   volumeDirtyForApp?: boolean;
   isShuffling?: boolean;
   isRepeating?: boolean;
+  repeatMode?: RepeatMode;
   settingsDirtyForApp?: boolean;
   spotifyClientId?: string;
   spotifyClientSecret?: string;
@@ -25,6 +36,7 @@ export interface PlaybackSession {
   artist: string;
   album: string;
   contextUri?: string;
+  queueTracks?: SessionQueueItem[];
   positionMs: number;
   durationMs: number;
   timestamp: number;
@@ -185,9 +197,16 @@ export function saveLastSession(update: Partial<PlaybackSession>): void {
     timestamp: Date.now(),
   };
   const isNewTrack = Boolean(update.trackUri && current.trackUri && update.trackUri !== current.trackUri);
+  const trackedInCurrentQueue = Boolean(
+    isNewTrack &&
+      update.source === 'applescript' &&
+      Array.isArray(current.queueTracks) &&
+      current.queueTracks.some((q) => q.id === update.trackUri)
+  );
+  const clearContext = isNewTrack && update.contextUri === undefined && !trackedInCurrentQueue;
   const merged: PlaybackSession = {
     ...current,
-    ...(isNewTrack && update.contextUri === undefined ? { contextUri: undefined } : {}),
+    ...(clearContext ? { contextUri: undefined, queueTracks: undefined } : {}),
     ...update,
     timestamp: Date.now(),
   };

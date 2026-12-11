@@ -22,7 +22,7 @@ import {
   getTrackInfo as getAppTrackInfo,
   handoffToSpotifyApp,
 } from './applescript.ts';
-import { saveLastSession, loadConfig, saveConfig, getHeadlessMode } from '../config.ts';
+import { saveLastSession, loadConfig, saveConfig, getHeadlessMode, type RepeatMode } from '../config.ts';
 import type { PlayerState, TrackInfo } from './types.ts';
 
 const execFileAsync = promisify(execFile);
@@ -43,6 +43,7 @@ const cfgInit = loadConfig();
 let volume = typeof cfgInit.volume === 'number' ? Math.max(0, Math.min(100, cfgInit.volume)) : 75;
 let isShuffling = Boolean(cfgInit.isShuffling);
 let isRepeating = Boolean(cfgInit.isRepeating);
+let repeatMode: RepeatMode = cfgInit.repeatMode || (isRepeating ? 'context' : 'off');
 
 function getCurrentPositionMs(): number {
   if (!currentTrack) return 0;
@@ -189,10 +190,17 @@ async function startFfplayAt(
 
     if (isNaturalTrackEnd(code, exitedAtMs, durMs, hadStreamError)) {
       recoveryAttempts = 0;
-      if (isRepeating && currentTrack) {
+      if (repeatMode === 'track' && currentTrack) {
         await startFfplayAt(0);
       } else if (queue.length > 1) {
-        await advanceQueue(1);
+        if (repeatMode === 'off' && !isShuffling && queueIndex >= queue.length - 1) {
+          playerState = 'stopped';
+          basePosMs = 0;
+          startedAtMs = 0;
+          persistSession();
+        } else {
+          await advanceQueue(1);
+        }
       } else {
         playerState = 'stopped';
         basePosMs = 0;
@@ -321,13 +329,16 @@ const server = http.createServer(async (req, res) => {
       queue = [meta];
       queueIndex = 0;
     }
+    const latestCfg = loadConfig();
+    if (!latestCfg.settingsDirtyForApp) {
+      isShuffling = Boolean(latestCfg.isShuffling);
+      isRepeating = Boolean(latestCfg.isRepeating);
+      repeatMode = latestCfg.repeatMode || (isRepeating ? 'context' : 'off');
+    }
     if (typeof body.volume === 'number') {
       volume = Math.max(0, Math.min(100, Math.round(body.volume)));
-    } else {
-      const latestCfg = loadConfig();
-      if (typeof latestCfg.volume === 'number') {
-        volume = Math.max(0, Math.min(100, Math.round(latestCfg.volume)));
-      }
+    } else if (typeof latestCfg.volume === 'number') {
+      volume = Math.max(0, Math.min(100, Math.round(latestCfg.volume)));
     }
     const ok = await startFfplayAt(body.positionMs || 0);
     return sendJson(res, ok ? 200 : 500, { success: ok, track: buildTrackInfo() });
@@ -471,8 +482,9 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && url === '/repeat') {
     const body = await readJsonBody(req);
     isRepeating = body.enabled !== undefined ? Boolean(body.enabled) : !isRepeating;
-    saveConfig({ isRepeating, settingsDirtyForApp: true });
-    return sendJson(res, 200, { success: true, isRepeating });
+    repeatMode = isRepeating ? (queue.length > 1 ? 'context' : 'track') : 'off';
+    saveConfig({ isRepeating, repeatMode, settingsDirtyForApp: true });
+    return sendJson(res, 200, { success: true, isRepeating, repeatMode });
   }
 
   if (req.method === 'POST' && url === '/stop') {

@@ -25,11 +25,14 @@ export function isNaturalTrackEnd(
   durationMs: number,
   hadStreamError: boolean
 ): boolean {
-  if (code !== 0 || hadStreamError) return false;
-  if (durationMs > 15_000 && exitedAtMs < durationMs - 8_000) {
+  if (code !== 0) return false;
+  if (durationMs > 15_000) {
+    // If ffplay reached within 8s of the track's known duration, any earlier
+    // transient TLS/HTTP warning was already recovered by -reconnect.
+    if (exitedAtMs >= durationMs - 8_000) return true;
     return false;
   }
-  return true;
+  return !hadStreamError;
 }
 
 export function buildFfplayArgs(streamUrl: string, posSec: number, volumePct: number): string[] {

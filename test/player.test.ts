@@ -535,8 +535,10 @@ test('PlaybackSession clears stale contextUri on track change and handoff lock c
 test('isNaturalTrackEnd and buildFfplayArgs protect against premature mid-song restarts', () => {
   // Mid-song exit (e.g. 90s out of 298s) with code 0 is NOT natural end
   assert.equal(isNaturalTrackEnd(0, 90_000, 298_000, false), false);
-  // Error exit at end of track is NOT natural end
-  assert.equal(isNaturalTrackEnd(0, 295_000, 298_000, true), false);
+  // Unknown-duration error exit is NOT natural end
+  assert.equal(isNaturalTrackEnd(0, 4_000, 0, true), false);
+  // Reaching track end (within 8s) with code 0 IS natural end even if -reconnect recovered an earlier transient warning
+  assert.equal(isNaturalTrackEnd(0, 295_000, 298_000, true), true);
   // Clean exit within 8s of track end IS natural end
   assert.equal(isNaturalTrackEnd(0, 294_000, 298_000, false), true);
 
@@ -581,6 +583,64 @@ test('selectBestYouTubeCandidate matches true artist over same-titled popular hi
   const pl = parseSpotifyContextUri('https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc');
   assert.equal(pl?.kind, 'playlist');
   assert.equal(pl?.uri, 'spotify:playlist:37i9dQZF1DXcBWIGoYBM5M');
+});
+
+test('PlaybackSession retains playlist context and queue across applescript track advance', () => {
+  const original = loadLastSession();
+
+  saveLastSession({
+    trackUri: 'spotify:track:111',
+    trackName: 'Song A',
+    artist: 'AUR',
+    album: 'Playlist Album',
+    contextUri: 'spotify:playlist:abc123',
+    queueTracks: [
+      { id: 'spotify:track:111', name: 'Song A', artist: 'AUR', album: 'Playlist Album', durationMs: 200000 },
+      { id: 'spotify:track:222', name: 'Song B', artist: 'AUR', album: 'Playlist Album', durationMs: 210000 },
+    ],
+    positionMs: 120000,
+    durationMs: 200000,
+    source: 'applescript',
+    pendingAppSync: false,
+  });
+
+  // AppleScript reports track change without contextUri: preserve contextUri & queueTracks
+  saveLastSession({
+    trackUri: 'spotify:track:222',
+    trackName: 'Song B',
+    artist: 'AUR',
+    album: 'Playlist Album',
+    positionMs: 2000,
+    durationMs: 210000,
+    source: 'applescript',
+    pendingAppSync: false,
+  });
+
+  const updated = loadLastSession();
+  assert.equal(updated?.contextUri, 'spotify:playlist:abc123');
+  assert.equal(updated?.queueTracks?.length, 2);
+
+  // Switching to an unrelated song outside that queue clears stale contextUri & queueTracks
+  saveLastSession({
+    trackUri: 'spotify:track:999',
+    trackName: 'Unrelated Song',
+    artist: 'Other',
+    album: 'Other',
+    positionMs: 1000,
+    durationMs: 190000,
+    source: 'applescript',
+    pendingAppSync: false,
+  });
+  const jumped = loadLastSession();
+  assert.equal(jumped?.contextUri, undefined);
+  assert.equal(jumped?.queueTracks, undefined);
+
+  const col = parseSpotifyContextUri('spotify:user:tejas:collection');
+  assert.equal(col?.kind, 'collection');
+
+  if (original) {
+    saveLastSession(original);
+  }
 });
 
 

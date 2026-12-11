@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { getValidUserToken } from './oauth.ts';
 import { isDaemonRunning } from './daemon.ts';
 import type { TrackInfo, PlayerState } from './types.ts';
-import { saveLastSession } from '../config.ts';
+import { saveLastSession, loadConfig, saveConfig, type RepeatMode, type SessionQueueItem } from '../config.ts';
 
 const SPOTIFY_API_BASE = 'https://api.spotify.com/v1';
 
@@ -204,6 +204,104 @@ export async function getWebPlaybackState(): Promise<TrackInfo | null> {
     artworkUrl: item.album?.images?.[0]?.url,
     contextUri,
   };
+}
+
+let lastContextSyncAt = 0;
+let lastContextSyncTrackKey = '';
+
+function toSessionQueueItem(item: any, contextUri?: string): SessionQueueItem | null {
+  if (!item || !item.name) return null;
+  const artists = (item.artists || []).map((a: any) => a.name).join(', ') || 'Unknown Artist';
+  return {
+    id: item.uri || (item.id ? `spotify:track:${item.id}` : item.name),
+    name: item.name,
+    artist: artists,
+    album: item.album?.name || '',
+    durationMs: item.duration_ms || 0,
+    ...(contextUri ? { contextUri } : {}),
+  };
+}
+
+/**
+ * Mirrors Spotify Desktop App's active playlist/album context, upcoming queue, and exact repeat_state
+ * ('off' | 'context' | 'track') from Web API into session/config for seamless headless handoff.
+ */
+export async function syncAppContextAndQueueFromWebApi(
+  expectedTrackUri?: string,
+  expectedTrackName?: string
+): Promise<void> {
+  const trackKey = expectedTrackUri || expectedTrackName || '';
+  const now = Date.now();
+  if (trackKey && trackKey === lastContextSyncTrackKey && now - lastContextSyncAt < 8_000) {
+    return;
+  }
+
+  const token = await getValidUserToken();
+  if (!token) return;
+
+  const [playerRes, queueRes] = await Promise.all([
+    apiRequest<any>('/me/player'),
+    apiRequest<any>('/me/player/queue'),
+  ]);
+  if (!playerRes.ok || !playerRes.data?.item) return;
+
+  const d = playerRes.data;
+  const apiItem = d.item;
+  const normExpected = (expectedTrackUri || '').split(':').pop() || '';
+  const normApi = (apiItem.uri || apiItem.id || '').split(':').pop() || '';
+  if (
+    expectedTrackUri &&
+    normExpected &&
+    normApi &&
+    normExpected !== normApi &&
+    expectedTrackName &&
+    (apiItem.name || '').toLowerCase() !== expectedTrackName.toLowerCase()
+  ) {
+    // Spotify Cloud Web API hasn't caught up to local Spotify.app track switch yet; retry on next poll
+    return;
+  }
+
+  lastContextSyncAt = now;
+  lastContextSyncTrackKey = trackKey;
+
+  const contextUri: string | undefined = d.context?.uri || undefined;
+  const repeatMode: RepeatMode =
+    d.repeat_state === 'track' ? 'track' : d.repeat_state === 'context' ? 'context' : 'off';
+
+  const cfg = loadConfig();
+  if (!cfg.settingsDirtyForApp) {
+    saveConfig({
+      isShuffling: Boolean(d.shuffle_state),
+      isRepeating: repeatMode !== 'off',
+      repeatMode,
+    });
+  }
+
+  const queueItems: SessionQueueItem[] = [];
+  const head = toSessionQueueItem(apiItem, contextUri);
+  if (head) queueItems.push(head);
+  if (queueRes.ok && Array.isArray(queueRes.data?.queue)) {
+    for (const q of queueRes.data.queue.slice(0, 25)) {
+      const converted = toSessionQueueItem(q, contextUri);
+      if (converted) queueItems.push(converted);
+    }
+  }
+
+  // If Spotify has no active playlist/album context and only 1 leftover queued track,
+  // avoid saving a tiny 2-track loop queue from prior listening history
+  const hasRealQueue = Boolean(contextUri || queueItems.length > 2);
+
+  saveLastSession({
+    trackUri: apiItem.uri || `spotify:track:${apiItem.id}`,
+    trackName: apiItem.name,
+    artist: (apiItem.artists || []).map((a: any) => a.name).join(', ') || 'Unknown Artist',
+    album: apiItem.album?.name || '',
+    contextUri,
+    queueTracks: hasRealQueue ? queueItems : undefined,
+    durationMs: apiItem.duration_ms || 0,
+    source: 'applescript',
+    pendingAppSync: false,
+  });
 }
 
 export interface WebPlayOptions {

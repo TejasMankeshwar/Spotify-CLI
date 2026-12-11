@@ -136,7 +136,7 @@ async function syncIfSpotifyAppOpen(handoff = true): Promise<boolean> {
         ...(shouldHandOffTrack && activeCliTrack
           ? {
               trackUri: activeCliTrack.id,
-              contextUri: st ? undefined : session?.contextUri,
+              contextUri: st?.contextUri || session?.contextUri,
               trackName: activeCliTrack.name,
               artist: activeCliTrack.artist,
               album: activeCliTrack.album,
@@ -314,7 +314,14 @@ export async function getTrackInfo(): Promise<TrackInfo | null> {
     return (await standalone.standaloneGetState()) || (await applescript.getTrackInfo({ skipSessionSave: true }));
   }
   if (await syncIfSpotifyAppOpen(false)) {
-    return applescript.getTrackInfo();
+    const track = await applescript.getTrackInfo();
+    if (track && (track.state === 'playing' || track.state === 'paused')) {
+      await Promise.race([
+        webPlayer.syncAppContextAndQueueFromWebApi(track.id, track.name),
+        new Promise((r) => setTimeout(r, 1200)),
+      ]).catch(() => {});
+    }
+    return track;
   }
 
   return standalone.standaloneGetState();
@@ -462,7 +469,7 @@ export async function play(uri?: string): Promise<PlayResult> {
         };
       } catch {}
     } else if (session.trackName) {
-      // Standalone 100% headless resume — preserve Spotify playlist/album queue when contextUri exists
+      // Standalone 100% headless resume — preserve Spotify playlist/album context or saved queue
       const fallbackMeta: StandaloneTrackMeta = {
         id: session.trackUri,
         name: session.trackName,
@@ -471,7 +478,7 @@ export async function play(uri?: string): Promise<PlayResult> {
         durationMs: session.durationMs,
         ...(session.contextUri ? { contextUri: session.contextUri } : {}),
       };
-      const ctxQueue = session.contextUri
+      let ctxQueue = session.contextUri
         ? await resolveStandaloneQueueForContext(session.contextUri, {
             uri: session.trackUri,
             name: session.trackName,
@@ -480,6 +487,30 @@ export async function play(uri?: string): Promise<PlayResult> {
             durationMs: session.durationMs,
           }).catch(() => null)
         : null;
+
+      if (!ctxQueue && Array.isArray(session.queueTracks) && session.queueTracks.length > 0) {
+        const savedQueue: StandaloneTrackMeta[] = session.queueTracks.map((item) => ({
+          id: item.id,
+          name: item.name,
+          artist: item.artist,
+          album: item.album,
+          durationMs: item.durationMs,
+          spotifyUrl: item.id.startsWith('spotify:track:') ? item.id : undefined,
+          contextUri: item.contextUri || session.contextUri,
+        }));
+        const idx = savedQueue.findIndex(
+          (q) =>
+            q.id === session.trackUri ||
+            (q.name.toLowerCase() === session.trackName.toLowerCase() &&
+              (!session.artist || q.artist.toLowerCase().includes(session.artist.toLowerCase())))
+        );
+        if (idx >= 0) {
+          ctxQueue = { queue: savedQueue, queueIndex: idx, primary: savedQueue[idx] };
+        } else {
+          savedQueue.unshift(fallbackMeta);
+          ctxQueue = { queue: savedQueue, queueIndex: 0, primary: savedQueue[0] };
+        }
+      }
 
       const playRes = await standalone.standalonePlayTrack(
         ctxQueue ? ctxQueue.primary : fallbackMeta,
