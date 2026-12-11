@@ -12,6 +12,7 @@ import {
   invalidateStreamCache,
   buildFfplayArgs,
   isNaturalTrackEnd,
+  stepQueueIndex,
   acquireHandoffLock,
   releaseHandoffLock,
   type StandaloneTrackMeta,
@@ -36,6 +37,8 @@ let playerState: PlayerState = 'stopped';
 let currentTrack: StandaloneTrackMeta | null = null;
 let queue: StandaloneTrackMeta[] = [];
 let queueIndex = 0;
+let historyStack: number[] = [];
+let forwardStack: number[] = [];
 let basePosMs = 0;
 let startedAtMs = 0;
 let recoveryAttempts = 0;
@@ -249,15 +252,14 @@ async function startFfplayAt(
 
 async function advanceQueue(delta: number): Promise<boolean> {
   if (queue.length === 0) return false;
-  if (isShuffling && queue.length > 1) {
-    let nextIdx = queueIndex;
-    for (let i = 0; i < 4 && nextIdx === queueIndex; i++) {
-      nextIdx = Math.floor(Math.random() * queue.length);
-    }
-    queueIndex = nextIdx;
-  } else {
-    queueIndex = (queueIndex + delta + queue.length) % queue.length;
-  }
+  queueIndex = stepQueueIndex(
+    queue.length,
+    queueIndex,
+    delta,
+    isShuffling,
+    historyStack,
+    forwardStack
+  );
 
   const nextMeta = queue[queueIndex];
   if (!nextMeta) return false;
@@ -321,6 +323,8 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 400, { success: false, error: 'Missing track or streamUrl' });
     }
     currentTrack = meta;
+    historyStack = [];
+    forwardStack = [];
     if (Array.isArray(body.queue) && body.queue.length > 0) {
       queue = body.queue;
       const idx = queue.findIndex((item) => item.id === meta.id || (item.name === meta.name && item.artist === meta.artist));

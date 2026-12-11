@@ -19,6 +19,56 @@ export function toPerceptualGain(pct: number): number {
   return Number(Math.pow(clamped / 100, 2.5).toFixed(4));
 }
 
+/**
+ * Computes the next queue index for forward (+1) or backward (-1) navigation while
+ * preserving exact playback history across shuffled and sequential queues.
+ */
+export function stepQueueIndex(
+  queueLength: number,
+  currentIndex: number,
+  delta: number,
+  isShuffling: boolean,
+  historyStack: number[],
+  forwardStack: number[]
+): number {
+  if (queueLength <= 0) return 0;
+  if (queueLength === 1) return 0;
+
+  if (delta < 0) {
+    if (historyStack.length > 0) {
+      const prevIdx = historyStack.pop()!;
+      if (prevIdx >= 0 && prevIdx < queueLength) {
+        forwardStack.push(currentIndex);
+        if (forwardStack.length > 100) forwardStack.shift();
+        return prevIdx;
+      }
+    }
+    forwardStack.push(currentIndex);
+    if (forwardStack.length > 100) forwardStack.shift();
+    return (currentIndex - 1 + queueLength) % queueLength;
+  }
+
+  historyStack.push(currentIndex);
+  if (historyStack.length > 100) historyStack.shift();
+
+  if (forwardStack.length > 0) {
+    const fwdIdx = forwardStack.pop()!;
+    if (fwdIdx >= 0 && fwdIdx < queueLength) {
+      return fwdIdx;
+    }
+  }
+
+  if (isShuffling) {
+    let nextIdx = currentIndex;
+    for (let i = 0; i < 4 && nextIdx === currentIndex; i++) {
+      nextIdx = Math.floor(Math.random() * queueLength);
+    }
+    return nextIdx;
+  }
+
+  return (currentIndex + delta + queueLength) % queueLength;
+}
+
 export function isNaturalTrackEnd(
   code: number | null,
   exitedAtMs: number,

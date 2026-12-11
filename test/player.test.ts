@@ -18,6 +18,7 @@ import {
   toPerceptualGain,
   isNaturalTrackEnd,
   buildFfplayArgs,
+  stepQueueIndex,
   selectBestYouTubeCandidate,
   acquireHandoffLock,
   isHandoffInProgress,
@@ -641,6 +642,30 @@ test('PlaybackSession retains playlist context and queue across applescript trac
   if (original) {
     saveLastSession(original);
   }
+});
+
+test('stepQueueIndex returns to exact previous track on backward navigation even when shuffling', () => {
+  const history: number[] = [];
+  const forward: number[] = [];
+
+  // Advance forward twice under shuffle from index 0
+  const idx1 = stepQueueIndex(10, 0, 1, true, history, forward);
+  assert.notEqual(idx1, 0);
+  const idx2 = stepQueueIndex(10, idx1, 1, true, history, forward);
+  assert.notEqual(idx2, idx1);
+
+  // Pressing previous twice must rewind idx2 -> idx1 -> 0 deterministically
+  const back1 = stepQueueIndex(10, idx2, -1, true, history, forward);
+  assert.equal(back1, idx1);
+  const back2 = stepQueueIndex(10, back1, -1, true, history, forward);
+  assert.equal(back2, 0);
+
+  // Pressing next again replays forward history 0 -> idx1 -> idx2
+  assert.equal(stepQueueIndex(10, back2, 1, true, history, forward), idx1);
+  assert.equal(stepQueueIndex(10, idx1, 1, true, history, forward), idx2);
+
+  // Backward with empty history steps sequentially instead of randomly
+  assert.equal(stepQueueIndex(5, 0, -1, true, [], []), 4);
 });
 
 
