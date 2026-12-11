@@ -130,7 +130,8 @@ async function syncIfSpotifyAppOpen(handoff = true): Promise<boolean> {
           }
         : null);
 
-      const shouldHandOffTrack = Boolean(activeCliTrack && !appIsPlaying);
+      const cliActivelyPlaying = Boolean(st && st.state === 'playing');
+      const shouldHandOffTrack = Boolean(activeCliTrack && (!appIsPlaying || cliActivelyPlaying));
 
       await applescript.handoffToSpotifyApp({
         ...(shouldHandOffTrack && activeCliTrack

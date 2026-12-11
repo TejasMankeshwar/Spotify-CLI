@@ -489,7 +489,7 @@ test('toPerceptualGain maps 0-100 volume onto Spotify-aligned logarithmic gain',
   assert.ok(toPerceptualGain(65) < 0.4);
 });
 
-test('PlaybackSession clears stale contextUri on track change and handoff lock coordinates callers', () => {
+test('PlaybackSession clears stale contextUri on track change and handoff lock coordinates callers', async () => {
   const original = loadLastSession();
 
   saveLastSession({
@@ -522,6 +522,9 @@ test('PlaybackSession clears stale contextUri on track change and handoff lock c
   assert.equal(switched?.pendingAppSync, true);
 
   releaseHandoffLock();
+  for (let i = 0; i < 30 && isHandoffInProgress(); i++) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
   assert.equal(acquireHandoffLock(), true);
   assert.equal(isHandoffInProgress(), true);
   assert.equal(acquireHandoffLock(), false);

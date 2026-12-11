@@ -13,6 +13,7 @@ import {
   buildFfplayArgs,
   isNaturalTrackEnd,
   stepQueueIndex,
+  killOrphanedStandalonePlayers,
   acquireHandoffLock,
   releaseHandoffLock,
   type StandaloneTrackMeta,
@@ -23,6 +24,7 @@ import {
   getTrackInfo as getAppTrackInfo,
   handoffToSpotifyApp,
 } from './applescript.ts';
+import { resolveSpotifyUri } from './search.ts';
 import { saveLastSession, loadConfig, saveConfig, getHeadlessMode, type RepeatMode } from '../config.ts';
 import type { PlayerState, TrackInfo } from './types.ts';
 
@@ -42,6 +44,7 @@ let forwardStack: number[] = [];
 let basePosMs = 0;
 let startedAtMs = 0;
 let recoveryAttempts = 0;
+let playbackGeneration = 0;
 const cfgInit = loadConfig();
 let volume = typeof cfgInit.volume === 'number' ? Math.max(0, Math.min(100, cfgInit.volume)) : 75;
 let isShuffling = Boolean(cfgInit.isShuffling);
@@ -120,9 +123,12 @@ function killFfplay(): void {
 
 async function startFfplayAt(
   positionMs: number,
-  options?: { preserveRecoveryCount?: boolean }
+  options?: { preserveRecoveryCount?: boolean; generation?: number }
 ): Promise<boolean> {
   if (!currentTrack || !currentTrack.streamUrl) return false;
+  if (typeof options?.generation === 'number' && options.generation !== playbackGeneration) {
+    return false;
+  }
   const ffplay = getFfplayPath();
   if (!ffplay) return false;
 
@@ -130,7 +136,9 @@ async function startFfplayAt(
     recoveryAttempts = 0;
   }
 
+  const gen = typeof options?.generation === 'number' ? options.generation : ++playbackGeneration;
   killFfplay();
+  killOrphanedStandalonePlayers(process.pid);
   basePosMs = Math.max(0, positionMs);
   const posSec = Math.floor(basePosMs / 1000);
   const args = buildFfplayArgs(currentTrack.streamUrl, posSec, volume);
@@ -234,10 +242,17 @@ async function startFfplayAt(
         }
       }
       await new Promise((r) => setTimeout(r, 350 * recoveryAttempts));
-      if (watcherStopped || isHandingOff || playerState === 'paused' || currentTrack !== trackSnapshot || ffplayChild) {
+      if (
+        gen !== playbackGeneration ||
+        watcherStopped ||
+        isHandingOff ||
+        playerState === 'paused' ||
+        currentTrack !== trackSnapshot ||
+        ffplayChild
+      ) {
         return;
       }
-      await startFfplayAt(exitedAtMs, { preserveRecoveryCount: true });
+      await startFfplayAt(exitedAtMs, { preserveRecoveryCount: true, generation: gen });
       return;
     }
 
@@ -252,6 +267,7 @@ async function startFfplayAt(
 
 async function advanceQueue(delta: number): Promise<boolean> {
   if (queue.length === 0) return false;
+  const gen = ++playbackGeneration;
   queueIndex = stepQueueIndex(
     queue.length,
     queueIndex,
@@ -268,15 +284,30 @@ async function advanceQueue(delta: number): Promise<boolean> {
     const resolved = await resolveAudioStream(nextMeta.name, nextMeta.artist, {
       durationMs: nextMeta.durationMs,
     });
-    if ('error' in resolved) return false;
+    if (gen !== playbackGeneration || 'error' in resolved) return false;
     nextMeta.streamUrl = resolved.streamUrl;
     if (!nextMeta.durationMs && resolved.durationMs) {
       nextMeta.durationMs = resolved.durationMs;
     }
   }
 
+  if (gen !== playbackGeneration) return false;
   currentTrack = nextMeta;
-  return startFfplayAt(0);
+
+  // Ensure real Spotify URI is resolved for accurate handoff if user opens Spotify.app later
+  if (!nextMeta.id.startsWith('spotify:track:') && nextMeta.name) {
+    resolveSpotifyUri(nextMeta.name, nextMeta.artist)
+      .then((resolvedUri) => {
+        if (resolvedUri && nextMeta === currentTrack) {
+          nextMeta.id = resolvedUri;
+          nextMeta.spotifyUrl = resolvedUri;
+          persistSession();
+        }
+      })
+      .catch(() => {});
+  }
+
+  return startFfplayAt(0, { generation: gen });
 }
 
 function readJsonBody(req: http.IncomingMessage): Promise<any> {
@@ -349,6 +380,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && url === '/pause') {
+    ++playbackGeneration;
     if (playerState === 'playing') {
       basePosMs = getCurrentPositionMs();
       startedAtMs = 0;
@@ -492,6 +524,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && url === '/stop') {
+    ++playbackGeneration;
     watcherStopped = true;
     if (watcherTimer) {
       clearTimeout(watcherTimer);
@@ -599,6 +632,7 @@ function scheduleWatcher() {
 scheduleWatcher();
 
 function cleanup(skipSessionPersist = false) {
+  ++playbackGeneration;
   watcherStopped = true;
   if (watcherTimer) {
     clearTimeout(watcherTimer);

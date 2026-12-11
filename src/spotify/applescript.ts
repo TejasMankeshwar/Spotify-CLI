@@ -812,16 +812,20 @@ export async function handoffToSpotifyApp(state: AppHandoffState): Promise<void>
     targetUri = (await resolveSpotifyUri(state.trackName, state.artist || '').catch(() => null)) || '';
   }
 
-  if (!freshAppPlaying && targetUri) {
+  const targetId = normalizeSpotifyTrackId(targetUri);
+  const freshSameTrack = Boolean(
+    freshAppTrack && targetId && normalizeSpotifyTrackId(freshAppTrack.id) === targetId
+  );
+
+  if (targetUri && (!freshAppPlaying || (state.shouldPlay && !freshSameTrack))) {
     const posSec = Math.max(0, Math.round(state.positionSec));
-    const targetId = normalizeSpotifyTrackId(targetUri);
     const handoffStartMs = Date.now();
 
     await playInContext(targetUri, state.contextUri, posSec, false);
 
     if (state.shouldPlay) {
       let stableHits = 0;
-      for (let attempt = 0; attempt < 5; attempt++) {
+      for (let attempt = 0; attempt < 8; attempt++) {
         await new Promise((r) => setTimeout(r, 400));
         const verifyTrack = await getTrackInfo({ skipSessionSave: true });
         const expectedPos = posSec + Math.floor((Date.now() - handoffStartMs) / 1000);

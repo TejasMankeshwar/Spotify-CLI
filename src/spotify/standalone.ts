@@ -213,6 +213,14 @@ export function isHandoffInProgress(): boolean {
     if (!fs.existsSync(file)) return false;
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!raw || typeof raw.ts !== 'number') return false;
+    if (typeof raw.pid === 'number') {
+      try {
+        process.kill(raw.pid, 0);
+      } catch {
+        fs.unlinkSync(file);
+        return false;
+      }
+    }
     if (Date.now() - raw.ts > 12000) {
       fs.unlinkSync(file);
       return false;
@@ -703,16 +711,48 @@ async function daemonRequest<T = any>(
   }
 }
 
+/**
+ * Terminates any stray standalone-worker or orphaned CLI ffplay processes
+ * so two tracks can never play simultaneously in total headless mode.
+ */
+export function killOrphanedStandalonePlayers(excludeWorkerPid?: number): void {
+  try {
+    const out = execSync('ps -ax -o pid=,command=', { encoding: 'utf8' });
+    for (const line of out.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const spaceIdx = trimmed.indexOf(' ');
+      if (spaceIdx <= 0) continue;
+      const pid = parseInt(trimmed.slice(0, spaceIdx), 10);
+      const cmd = trimmed.slice(spaceIdx + 1);
+      if (!Number.isFinite(pid) || pid <= 0 || pid === process.pid || pid === excludeWorkerPid) continue;
+      const isWorker = cmd.includes('standalone-worker.ts');
+      const isCliFfplay = cmd.includes('ffplay') && cmd.includes('loudnorm=I=-14:TP=-1.5:LRA=11');
+      if (isWorker || isCliFfplay) {
+        try {
+          process.kill(pid, 'SIGCONT');
+        } catch {}
+        try {
+          process.kill(pid, isCliFfplay ? 'SIGKILL' : 'SIGTERM');
+        } catch {}
+      }
+    }
+  } catch {}
+}
+
 export async function ensureStandaloneDaemon(): Promise<StandaloneDaemonInfo | null> {
   const existing = readDaemonInfo();
   if (existing) {
-    const ping = await daemonRequest(existing, 'GET', '/state', undefined, 1000);
+    const ping = await daemonRequest(existing, 'GET', '/state', undefined, 1500);
     if (ping.ok) return existing;
   }
 
   if (!isStandaloneSupported()) {
     return null;
   }
+
+  // Clear any unresponsive/stale workers or stray ffplay children before spawning a fresh worker
+  killOrphanedStandalonePlayers();
 
   const dir = getStandaloneDir();
   const logFile = path.join(dir, 'daemon.log');
@@ -747,6 +787,7 @@ export async function ensureStandaloneDaemon(): Promise<StandaloneDaemonInfo | n
 export async function stopStandaloneDaemon(): Promise<{ success: boolean; message: string }> {
   const info = readDaemonInfo();
   if (!info) {
+    killOrphanedStandalonePlayers();
     return { success: true, message: 'Standalone headless player is not running.' };
   }
 
@@ -754,6 +795,7 @@ export async function stopStandaloneDaemon(): Promise<{ success: boolean; messag
   try {
     process.kill(info.pid, 'SIGTERM');
   } catch {}
+  killOrphanedStandalonePlayers();
   try {
     const file = getDaemonInfoFile();
     if (fs.existsSync(file)) fs.unlinkSync(file);
