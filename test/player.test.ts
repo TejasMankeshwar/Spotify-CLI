@@ -5,7 +5,7 @@ import { renderTrackCard, renderCompactTicker } from '../src/ui/card.ts';
 import { renderProgressBar, renderVolumeBar } from '../src/ui/progress.ts';
 import { stripAnsi } from '../src/ui/ansi.ts';
 import { parseVolumeInput, parseSeekInput } from '../src/spotify/applescript.ts';
-import { searchTracks, resolveSpotifyUri } from '../src/spotify/search.ts';
+import { searchTracks, resolveSpotifyUri, parseSpotifyContextUri } from '../src/spotify/search.ts';
 import { loadTrackCache, loadLastSession, saveLastSession, loadConfig, saveConfig } from '../src/config.ts';
 import { renderBanner, applyGradient, DEFAULT_GRADIENT_STOPS } from '../src/ui/banner.ts';
 import { parseLyricsMode } from '../src/spotify/lyrics.ts';
@@ -16,6 +16,9 @@ import { getActivePlaybackEngine, isHeadlessReady, play, playUriDetailed, playSe
 import { formatMs, webPlayDetailed } from '../src/spotify/web-player.ts';
 import {
   toPerceptualGain,
+  isNaturalTrackEnd,
+  buildFfplayArgs,
+  selectBestYouTubeCandidate,
   acquireHandoffLock,
   isHandoffInProgress,
   releaseHandoffLock,
@@ -527,6 +530,57 @@ test('PlaybackSession clears stale contextUri on track change and handoff lock c
   if (original) {
     saveLastSession(original);
   }
+});
+
+test('isNaturalTrackEnd and buildFfplayArgs protect against premature mid-song restarts', () => {
+  // Mid-song exit (e.g. 90s out of 298s) with code 0 is NOT natural end
+  assert.equal(isNaturalTrackEnd(0, 90_000, 298_000, false), false);
+  // Error exit at end of track is NOT natural end
+  assert.equal(isNaturalTrackEnd(0, 295_000, 298_000, true), false);
+  // Clean exit within 8s of track end IS natural end
+  assert.equal(isNaturalTrackEnd(0, 294_000, 298_000, false), true);
+
+  const httpsArgs = buildFfplayArgs('https://example.com/audio.m4a', 120, 65);
+  assert.ok(httpsArgs.includes('-reconnect'));
+  assert.ok(httpsArgs.includes('-reconnect_streamed'));
+  assert.ok(httpsArgs.includes('-reconnect_on_network_error'));
+  assert.ok(httpsArgs.includes('-ss') && httpsArgs.includes('120'));
+
+  const localArgs = buildFfplayArgs('/tmp/local.wav', 0, 65);
+  assert.equal(localArgs.includes('-reconnect'), false);
+});
+
+test('selectBestYouTubeCandidate matches true artist over same-titled popular hits', () => {
+  const chosen = selectBestYouTubeCandidate(
+    [
+      {
+        id: 'lXqvdKl3S2k',
+        title: 'Tum Se (Full Audio): Shahid Kapoor, Kriti Sanon | Sachin-Jigar,Raghav Chaitanya',
+        channel: 'T-Series',
+        durationSec: 264,
+      },
+      {
+        id: 'cover123',
+        title: 'AUR - Tum Se (Slowed + Reverb)',
+        channel: 'RandomLoFi',
+        durationSec: 310,
+      },
+      {
+        id: 'XyDd-bk2QTU',
+        title: 'AUR - Tum Se | تم سے (Official Music Video)',
+        channel: 'AUR',
+        durationSec: 283,
+      },
+    ],
+    'Tum Se',
+    'AUR',
+    283_000
+  );
+  assert.equal(chosen?.id, 'XyDd-bk2QTU');
+
+  const pl = parseSpotifyContextUri('https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc');
+  assert.equal(pl?.kind, 'playlist');
+  assert.equal(pl?.uri, 'spotify:playlist:37i9dQZF1DXcBWIGoYBM5M');
 });
 
 

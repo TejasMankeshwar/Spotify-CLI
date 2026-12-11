@@ -387,6 +387,106 @@ export async function resolveSpotifyUri(title: string, artist = '', isrc?: strin
   return null;
 }
 
+export interface SpotifyContextRef {
+  kind: 'playlist' | 'album';
+  id: string;
+  uri: string;
+}
+
+export function parseSpotifyContextUri(input: string): SpotifyContextRef | null {
+  const m = input
+    .trim()
+    .match(/(?:spotify:(playlist|album):|open\.spotify\.com\/(playlist|album)\/)([a-zA-Z0-9]+)/i);
+  if (!m) return null;
+  const kind = (m[1] || m[2]).toLowerCase() as 'playlist' | 'album';
+  const id = m[3];
+  return { kind, id, uri: `spotify:${kind}:${id}` };
+}
+
+/**
+ * Resolves tracks from a Spotify playlist or album URI/URL (via Web API when authorized,
+ * or Spotify's public embed metadata otherwise) for headless queue playback.
+ */
+export async function resolveSpotifyContextTracks(
+  input: string
+): Promise<{ kind: 'playlist' | 'album'; uri: string; tracks: SearchResultItem[] } | null> {
+  const ctx = parseSpotifyContextUri(input);
+  if (!ctx) return null;
+
+  try {
+    const token = (await getSpotifyApiToken()) || (await getValidUserToken());
+    if (token) {
+      const apiUrl =
+        ctx.kind === 'playlist'
+          ? `https://api.spotify.com/v1/playlists/${ctx.id}/tracks?limit=100`
+          : `https://api.spotify.com/v1/albums/${ctx.id}`;
+      const res = await fetch(apiUrl, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (res.ok) {
+        const data: any = await res.json();
+        const rawItems: any[] =
+          ctx.kind === 'playlist'
+            ? (data.items || []).map((it: any) => it?.track).filter(Boolean)
+            : (data.tracks?.items || []);
+        const albumName = ctx.kind === 'album' ? data.name || 'Album' : '';
+        const tracks: SearchResultItem[] = rawItems
+          .filter((t: any) => t && t.name)
+          .map((t: any) => ({
+            id: t.id || t.uri || t.name,
+            name: t.name,
+            artist: (t.artists || []).map((a: any) => a.name).join(', ') || 'Unknown Artist',
+            album: t.album?.name || albumName,
+            durationMs: t.duration_ms || 0,
+            durationFormatted: formatTime((t.duration_ms || 0) / 1000),
+            uri: t.uri || (t.id ? `spotify:track:${t.id}` : ''),
+            source: 'spotify' as const,
+          }));
+        if (tracks.length > 0) {
+          return { kind: ctx.kind, uri: ctx.uri, tracks };
+        }
+      }
+    }
+  } catch {}
+
+  try {
+    const res = await fetch(`https://open.spotify.com/embed/${ctx.kind}/${ctx.id}`, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(3500),
+    });
+    if (res.ok) {
+      const html = await res.text();
+      const match = html.match(/<script id="__NEXT_DATA__"[^>]*>([^<]+)<\/script>/);
+      if (match) {
+        const d = JSON.parse(match[1]);
+        const entity = d.props?.pageProps?.state?.data?.entity;
+        const rawList: any[] = entity?.trackList || [];
+        const tracks: SearchResultItem[] = rawList
+          .filter((t: any) => t && t.title)
+          .map((t: any) => ({
+            id: t.uri || t.uid || t.title,
+            name: t.title,
+            artist: t.subtitle || 'Unknown Artist',
+            album: entity?.name || '',
+            durationMs: t.duration || 0,
+            durationFormatted: formatTime((t.duration || 0) / 1000),
+            uri: t.uri || '',
+            source: 'spotify' as const,
+          }));
+        if (tracks.length > 0) {
+          return { kind: ctx.kind, uri: ctx.uri, tracks };
+        }
+      }
+    }
+  } catch {}
+
+  return null;
+}
+
 export async function searchTracks(
   query: string,
   limit = 8,

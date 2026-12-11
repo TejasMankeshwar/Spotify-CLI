@@ -13,7 +13,13 @@ import {
   startLibrespotOAuth,
 } from './daemon.ts';
 import { getValidUserToken, startInteractiveOAuthLogin, loadSavedAuth, clearSavedAuth } from './oauth.ts';
-import { resolveSpotifyUri, searchTracks, getSpotifyApiToken } from './search.ts';
+import {
+  resolveSpotifyUri,
+  searchTracks,
+  getSpotifyApiToken,
+  parseSpotifyContextUri,
+  resolveSpotifyContextTracks,
+} from './search.ts';
 import * as standalone from './standalone.ts';
 import type { StandaloneTrackMeta } from './standalone.ts';
 import { loadLastSession, saveLastSession, getHeadlessMode, loadConfig, saveConfig, type HeadlessMode } from '../config.ts';
@@ -260,6 +266,49 @@ async function resolveTrackMetaByUri(uri: string): Promise<StandaloneTrackMeta |
   return null;
 }
 
+async function resolveStandaloneQueueForContext(
+  contextInput: string,
+  currentTrack?: { uri: string; name: string; artist: string; album: string; durationMs: number }
+): Promise<{ queue: StandaloneTrackMeta[]; queueIndex: number; primary: StandaloneTrackMeta } | null> {
+  const ctx = await resolveSpotifyContextTracks(contextInput);
+  if (!ctx || ctx.tracks.length === 0) return null;
+
+  const queue: StandaloneTrackMeta[] = ctx.tracks.map((t) => ({
+    id: t.uri || `standalone:${t.id}`,
+    name: t.name,
+    artist: t.artist,
+    album: t.album,
+    durationMs: t.durationMs,
+    spotifyUrl: t.uri || undefined,
+    contextUri: ctx.uri,
+  }));
+
+  let queueIndex = 0;
+  if (currentTrack) {
+    const idx = queue.findIndex(
+      (q) =>
+        (currentTrack.uri && q.id === currentTrack.uri) ||
+        (q.name.toLowerCase() === currentTrack.name.toLowerCase() &&
+          (!currentTrack.artist || q.artist.toLowerCase().includes(currentTrack.artist.toLowerCase())))
+    );
+    if (idx >= 0) {
+      queueIndex = idx;
+    } else if (currentTrack.name) {
+      queue.unshift({
+        id: currentTrack.uri,
+        name: currentTrack.name,
+        artist: currentTrack.artist,
+        album: currentTrack.album,
+        durationMs: currentTrack.durationMs,
+        contextUri: ctx.uri,
+      });
+      queueIndex = 0;
+    }
+  }
+
+  return { queue, queueIndex, primary: queue[queueIndex] };
+}
+
 export async function getTrackInfo(): Promise<TrackInfo | null> {
   if (standalone.isHandoffInProgress()) {
     return (await standalone.standaloneGetState()) || (await applescript.getTrackInfo({ skipSessionSave: true }));
@@ -303,6 +352,22 @@ export async function play(uri?: string): Promise<PlayResult> {
         success: false,
         state: 'error',
         message: daemonStatus.error || 'Failed to initialize headless audio daemon.',
+      };
+    }
+
+    const ctxQueue = parseSpotifyContextUri(uri) ? await resolveStandaloneQueueForContext(uri) : null;
+    if (ctxQueue) {
+      const playRes = await standalone.standalonePlayTrack(ctxQueue.primary, {
+        queue: ctxQueue.queue,
+        queueIndex: ctxQueue.queueIndex,
+      });
+      return {
+        success: playRes.success,
+        state: playRes.success ? 'started' : 'error',
+        track: playRes.track || null,
+        message: playRes.success
+          ? `Playing: ${ctxQueue.primary.name}${ctxQueue.primary.artist ? ' by ' + ctxQueue.primary.artist : ''}`
+          : playRes.error || 'Failed to start standalone playlist playback.',
       };
     }
 
@@ -397,16 +462,30 @@ export async function play(uri?: string): Promise<PlayResult> {
         };
       } catch {}
     } else if (session.trackName) {
-      // Standalone 100% headless resume — never opens Spotify.app
+      // Standalone 100% headless resume — preserve Spotify playlist/album queue when contextUri exists
+      const fallbackMeta: StandaloneTrackMeta = {
+        id: session.trackUri,
+        name: session.trackName,
+        artist: session.artist,
+        album: session.album,
+        durationMs: session.durationMs,
+        ...(session.contextUri ? { contextUri: session.contextUri } : {}),
+      };
+      const ctxQueue = session.contextUri
+        ? await resolveStandaloneQueueForContext(session.contextUri, {
+            uri: session.trackUri,
+            name: session.trackName,
+            artist: session.artist,
+            album: session.album,
+            durationMs: session.durationMs,
+          }).catch(() => null)
+        : null;
+
       const playRes = await standalone.standalonePlayTrack(
-        {
-          id: session.trackUri,
-          name: session.trackName,
-          artist: session.artist,
-          album: session.album,
-          durationMs: session.durationMs,
-        },
-        { positionMs: session.positionMs }
+        ctxQueue ? ctxQueue.primary : fallbackMeta,
+        ctxQueue
+          ? { positionMs: session.positionMs, queue: ctxQueue.queue, queueIndex: ctxQueue.queueIndex }
+          : { positionMs: session.positionMs }
       );
       if (playRes.success) {
         return {
@@ -539,6 +618,18 @@ export async function playUriDetailed(
     return { success: true };
   }
 
+  const ctxQueue = !trackHint && parseSpotifyContextUri(uri) ? await resolveStandaloneQueueForContext(uri) : null;
+  if (ctxQueue) {
+    const res = await standalone.standalonePlayTrack(ctxQueue.primary, {
+      queue: ctxQueue.queue,
+      queueIndex: ctxQueue.queueIndex,
+    });
+    return {
+      success: res.success,
+      error: res.error,
+    };
+  }
+
   const meta: StandaloneTrackMeta | null =
     trackHint && trackHint.name
       ? {
@@ -598,6 +689,16 @@ export async function playSearch(
   }
 
   // Standalone 100% headless playback ('total' mode): never opens Spotify.app
+  if (parseSpotifyContextUri(query) || /(?:spotify:track:|open\.spotify\.com\/track\/)/i.test(query)) {
+    const uriRes = await playUriDetailed(query, inBackground);
+    return {
+      trackName: query,
+      hasDirectUri: true,
+      success: uriRes.success,
+      error: uriRes.error,
+    };
+  }
+
   const daemonStatus = await ensureHeadlessDaemonReady();
   if (!daemonStatus.ready) {
     return {

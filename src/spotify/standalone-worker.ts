@@ -9,7 +9,9 @@ import {
   getStandaloneDir,
   formatStandaloneTime,
   resolveAudioStream,
-  toPerceptualGain,
+  invalidateStreamCache,
+  buildFfplayArgs,
+  isNaturalTrackEnd,
   acquireHandoffLock,
   releaseHandoffLock,
   type StandaloneTrackMeta,
@@ -36,6 +38,7 @@ let queue: StandaloneTrackMeta[] = [];
 let queueIndex = 0;
 let basePosMs = 0;
 let startedAtMs = 0;
+let recoveryAttempts = 0;
 const cfgInit = loadConfig();
 let volume = typeof cfgInit.volume === 'number' ? Math.max(0, Math.min(100, cfgInit.volume)) : 75;
 let isShuffling = Boolean(cfgInit.isShuffling);
@@ -77,6 +80,7 @@ function buildTrackInfo(): TrackInfo | null {
     isShuffling,
     spotifyUrl: currentTrack.spotifyUrl || currentTrack.id,
     artworkUrl: currentTrack.artworkUrl,
+    contextUri: currentTrack.contextUri,
   };
 }
 
@@ -89,6 +93,7 @@ function persistSession(): void {
     album: currentTrack.album,
     positionMs: getCurrentPositionMs(),
     durationMs: currentTrack.durationMs,
+    ...(currentTrack.contextUri ? { contextUri: currentTrack.contextUri } : {}),
     source: 'standalone',
     pendingAppSync: true,
   });
@@ -109,40 +114,44 @@ function killFfplay(): void {
   } catch {}
 }
 
-async function startFfplayAt(positionMs: number): Promise<boolean> {
+async function startFfplayAt(
+  positionMs: number,
+  options?: { preserveRecoveryCount?: boolean }
+): Promise<boolean> {
   if (!currentTrack || !currentTrack.streamUrl) return false;
   const ffplay = getFfplayPath();
   if (!ffplay) return false;
 
+  if (!options?.preserveRecoveryCount) {
+    recoveryAttempts = 0;
+  }
+
   killFfplay();
   basePosMs = Math.max(0, positionMs);
   const posSec = Math.floor(basePosMs / 1000);
+  const args = buildFfplayArgs(currentTrack.streamUrl, posSec, volume);
 
-  const audioFilter = `loudnorm=I=-14:TP=-1.5:LRA=11,volume=${toPerceptualGain(volume)}`;
-  const args = [
-    '-nodisp',
-    '-autoexit',
-    '-loglevel',
-    'error',
-    '-af',
-    audioFilter,
-  ];
-  if (posSec > 0) {
-    args.push('-ss', posSec.toString());
-  }
-  args.push(currentTrack.streamUrl);
-
+  let hadStreamError = false;
+  let hadHttp403 = false;
   intentionalKill = false;
+  const spawnedAtMs = Date.now();
   const child = spawn(ffplay, args, {
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   child.stderr?.on('data', (chunk) => {
     const msg = chunk.toString().trim();
-    if (msg) console.error('[ffplay]', msg);
+    if (!msg) return;
+    console.error('[ffplay]', msg);
+    if (/403|forbidden|partial file|connection reset|invalid data|error in the pull|ends prematurely|i\/o error|io error|timed out/i.test(msg)) {
+      hadStreamError = true;
+    }
+    if (/403|forbidden/i.test(msg)) {
+      hadHttp403 = true;
+    }
   });
   ffplayChild = child;
   playerState = 'playing';
-  startedAtMs = Date.now();
+  startedAtMs = spawnedAtMs;
   persistSession();
 
   // Pre-warm next track's stream URL in background for instant skipping
@@ -150,7 +159,7 @@ async function startFfplayAt(positionMs: number): Promise<boolean> {
     const nextIdx = (queueIndex + 1) % queue.length;
     const nextItem = queue[nextIdx];
     if (nextItem && !nextItem.streamUrl) {
-      resolveAudioStream(nextItem.name, nextItem.artist)
+      resolveAudioStream(nextItem.name, nextItem.artist, { durationMs: nextItem.durationMs })
         .then((res) => {
           if (!('error' in res)) {
             nextItem.streamUrl = res.streamUrl;
@@ -171,8 +180,15 @@ async function startFfplayAt(positionMs: number): Promise<boolean> {
       return;
     }
 
-    // Track reached natural end
-    if (code === 0) {
+    const exitedAtMs = getCurrentPositionMs();
+    const durMs = currentTrack?.durationMs || 0;
+    const survivedMs = Date.now() - spawnedAtMs;
+    if (survivedMs > 15_000 && !hadStreamError) {
+      recoveryAttempts = 0;
+    }
+
+    if (isNaturalTrackEnd(code, exitedAtMs, durMs, hadStreamError)) {
+      recoveryAttempts = 0;
       if (isRepeating && currentTrack) {
         await startFfplayAt(0);
       } else if (queue.length > 1) {
@@ -183,12 +199,41 @@ async function startFfplayAt(positionMs: number): Promise<boolean> {
         startedAtMs = 0;
         persistSession();
       }
-    } else {
-      playerState = 'paused';
-      basePosMs = getCurrentPositionMs();
-      startedAtMs = 0;
-      persistSession();
+      return;
     }
+
+    // Premature stream disconnect/error: recover from exact cutoff position instead of restarting from 0
+    if (currentTrack && recoveryAttempts < 3) {
+      recoveryAttempts++;
+      basePosMs = exitedAtMs;
+      startedAtMs = 0;
+      const trackSnapshot = currentTrack;
+      if (hadHttp403 || recoveryAttempts >= 2) {
+        invalidateStreamCache(trackSnapshot.name, trackSnapshot.artist);
+        const refreshed = await resolveAudioStream(trackSnapshot.name, trackSnapshot.artist, {
+          forceRefresh: true,
+          durationMs: trackSnapshot.durationMs,
+        }).catch(() => null);
+        if (currentTrack !== trackSnapshot) return;
+        if (refreshed && !('error' in refreshed)) {
+          trackSnapshot.streamUrl = refreshed.streamUrl;
+          if (!trackSnapshot.durationMs && refreshed.durationMs) {
+            trackSnapshot.durationMs = refreshed.durationMs;
+          }
+        }
+      }
+      await new Promise((r) => setTimeout(r, 350 * recoveryAttempts));
+      if (watcherStopped || isHandingOff || playerState === 'paused' || currentTrack !== trackSnapshot || ffplayChild) {
+        return;
+      }
+      await startFfplayAt(exitedAtMs, { preserveRecoveryCount: true });
+      return;
+    }
+
+    playerState = 'paused';
+    basePosMs = exitedAtMs;
+    startedAtMs = 0;
+    persistSession();
   });
 
   return true;
@@ -210,7 +255,9 @@ async function advanceQueue(delta: number): Promise<boolean> {
   if (!nextMeta) return false;
 
   if (!nextMeta.streamUrl) {
-    const resolved = await resolveAudioStream(nextMeta.name, nextMeta.artist);
+    const resolved = await resolveAudioStream(nextMeta.name, nextMeta.artist, {
+      durationMs: nextMeta.durationMs,
+    });
     if ('error' in resolved) return false;
     nextMeta.streamUrl = resolved.streamUrl;
     if (!nextMeta.durationMs && resolved.durationMs) {
@@ -496,6 +543,7 @@ async function checkSpotifyAndHandoff(): Promise<void> {
     try {
       await handoffToSpotifyApp({
         trackUri: handoffTrack?.id,
+        contextUri: handoffTrack?.contextUri,
         trackName: handoffTrack?.name,
         artist: handoffTrack?.artist,
         album: handoffTrack?.album,

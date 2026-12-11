@@ -19,6 +19,44 @@ export function toPerceptualGain(pct: number): number {
   return Number(Math.pow(clamped / 100, 2.5).toFixed(4));
 }
 
+export function isNaturalTrackEnd(
+  code: number | null,
+  exitedAtMs: number,
+  durationMs: number,
+  hadStreamError: boolean
+): boolean {
+  if (code !== 0 || hadStreamError) return false;
+  if (durationMs > 15_000 && exitedAtMs < durationMs - 8_000) {
+    return false;
+  }
+  return true;
+}
+
+export function buildFfplayArgs(streamUrl: string, posSec: number, volumePct: number): string[] {
+  const audioFilter = `loudnorm=I=-14:TP=-1.5:LRA=11,volume=${toPerceptualGain(volumePct)}`;
+  const args: string[] = [];
+  if (/^https?:\/\//i.test(streamUrl)) {
+    args.push(
+      '-reconnect',
+      '1',
+      '-reconnect_streamed',
+      '1',
+      '-reconnect_on_network_error',
+      '1',
+      '-reconnect_on_http_error',
+      '4xx,5xx',
+      '-reconnect_delay_max',
+      '3'
+    );
+  }
+  args.push('-nodisp', '-autoexit', '-loglevel', 'error', '-af', audioFilter);
+  if (posSec > 0) {
+    args.push('-ss', posSec.toString());
+  }
+  args.push(streamUrl);
+  return args;
+}
+
 /**
  * Reads Spotify Desktop's saved prefs volume if Spotify exited after our last poll.
  */
@@ -65,6 +103,15 @@ export interface StandaloneTrackMeta {
   spotifyUrl?: string;
   artworkUrl?: string;
   streamUrl?: string;
+  contextUri?: string;
+}
+
+export interface YouTubeCandidate {
+  id: string;
+  title: string;
+  channel: string;
+  uploader?: string;
+  durationSec: number;
 }
 
 export interface StandaloneDaemonInfo {
@@ -84,7 +131,10 @@ interface CachedStream {
   streamUrl: string;
   durationMs: number;
   expiresAt: number;
+  v?: number;
 }
+
+const STREAM_CACHE_VERSION = 2;
 
 export function getStandaloneDir(): string {
   const dir = path.join(getConfigDir(), 'standalone');
@@ -263,14 +313,211 @@ function saveStreamCache(key: string, entry: CachedStream): void {
   } catch {}
 }
 
+function streamCacheKey(title: string, artist = ''): string {
+  return `${title.toLowerCase().trim()}::${artist.toLowerCase().trim()}`;
+}
+
+export function invalidateStreamCache(title: string, artist = ''): void {
+  try {
+    const file = getStreamCacheFile();
+    if (!fs.existsSync(file)) return;
+    const cache = loadStreamCache();
+    const key = streamCacheKey(title, artist);
+    if (key in cache) {
+      delete cache[key];
+      fs.writeFileSync(file, JSON.stringify(cache), 'utf8');
+    }
+  } catch {}
+}
+
+function computeStreamExpiryMs(streamUrl: string): number {
+  const defaultExpiry = Date.now() + 90 * 60 * 1000;
+  try {
+    const expParam = new URL(streamUrl).searchParams.get('expire');
+    if (expParam) {
+      const urlExpireMs = parseInt(expParam, 10) * 1000;
+      if (Number.isFinite(urlExpireMs) && urlExpireMs > Date.now()) {
+        return Math.min(defaultExpiry, urlExpireMs - 5 * 60_000);
+      }
+    }
+  } catch {}
+  return defaultExpiry;
+}
+
+function parseDurationLabelSec(label?: string): number {
+  if (!label) return 0;
+  const parts = label.trim().split(':').map((p) => parseInt(p, 10));
+  if (parts.some((n) => Number.isNaN(n))) return 0;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return parts.length === 1 ? parts[0] : 0;
+}
+
+function tokenizeWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+}
+
+function containsWholeWord(haystack: string, word: string): boolean {
+  const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[^\\p{L}\\p{N}])${escaped}($|[^\\p{L}\\p{N}])`, 'iu').test(haystack);
+}
+
+const PENALTY_MODIFIERS = [
+  'cover',
+  'slowed',
+  'reverb',
+  'lofi',
+  'lo-fi',
+  '8d',
+  'karaoke',
+  'instrumental',
+  'reaction',
+  'teaser',
+  'trailer',
+  'episode',
+  'preview',
+  'remix',
+  'mashup',
+  'unplugged',
+  'live',
+];
+
+export function selectBestYouTubeCandidate(
+  candidates: YouTubeCandidate[],
+  title: string,
+  artist = '',
+  expectedDurationMs = 0
+): YouTubeCandidate | null {
+  if (candidates.length === 0) return null;
+
+  const cleanTitle = title.replace(/\s*\(From\s+[^)]+\)/gi, '').trim();
+  const titleTokens = tokenizeWords(cleanTitle);
+  const artistList = artist
+    .split(/,|&|\bfeat\.?\b|\bft\.?\b/i)
+    .map((a) => a.trim())
+    .filter(Boolean);
+  const artistTokens = tokenizeWords(artistList.join(' '));
+  const queryCombinedLower = `${cleanTitle} ${artist}`.toLowerCase();
+  const expectedSec = expectedDurationMs > 0 ? expectedDurationMs / 1000 : 0;
+
+  let best: YouTubeCandidate | null = null;
+  let bestScore = -Infinity;
+
+  for (const cand of candidates) {
+    const cTitle = (cand.title || '').toLowerCase();
+    const cChannel = `${cand.channel || ''} ${cand.uploader || ''}`.toLowerCase();
+    let score = 0;
+
+    // 1. Title overlap
+    if (titleTokens.length > 0) {
+      const matched = titleTokens.filter((w) => containsWholeWord(cTitle, w)).length;
+      score += (matched / titleTokens.length) * 40;
+    }
+    if (cleanTitle.length >= 3 && cTitle.includes(cleanTitle.toLowerCase())) {
+      score += 25;
+    }
+
+    // 2. Artist verification against both channel/uploader and title
+    if (artistTokens.length > 0) {
+      const channelFullMatch = artistList.some((a) => {
+        const al = a.toLowerCase();
+        return al.length >= 2 && (containsWholeWord(cChannel, al) || cChannel.includes(`${al} - topic`));
+      });
+      const titleArtistHits = artistTokens.filter((w) => containsWholeWord(cTitle, w)).length;
+      const channelArtistHits = artistTokens.filter((w) => containsWholeWord(cChannel, w)).length;
+
+      if (channelFullMatch) score += 120;
+      else if (channelArtistHits > 0) score += (channelArtistHits / artistTokens.length) * 90;
+
+      if (titleArtistHits > 0) score += (titleArtistHits / artistTokens.length) * 80;
+
+      if (!channelFullMatch && channelArtistHits === 0 && titleArtistHits === 0) {
+        score -= 90;
+      }
+    }
+
+    // 3. Duration consistency
+    if (expectedSec > 0 && cand.durationSec > 0) {
+      const diff = Math.abs(cand.durationSec - expectedSec);
+      if (cand.durationSec < 30 && expectedSec > 60) score -= 200;
+      else if (cand.durationSec > expectedSec * 1.8 && cand.durationSec > 600) score -= 150;
+      else if (diff <= 4) score += 45;
+      else if (diff <= 10) score += 25;
+      else if (diff <= 20) score += 10;
+      else if (diff > 45) score -= 35;
+    }
+
+    // 4. Penalize unwanted covers/remixes/episodes unless requested
+    for (const mod of PENALTY_MODIFIERS) {
+      if (!queryCombinedLower.includes(mod) && containsWholeWord(cTitle, mod)) {
+        score -= 65;
+      }
+    }
+
+    // 5. Prefer Topic / official audio or video uploads over random lyric reuploads
+    if (cChannel.includes('- topic') || cTitle.includes('official audio') || cTitle.includes('official music video')) {
+      score += 15;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = cand;
+    }
+  }
+
+  return best;
+}
+
+async function fetchYouTubeSearchCandidates(searchQuery: string): Promise<YouTubeCandidate[]> {
+  try {
+    const res = await fetch(`https://www.youtube.com/results?search_query=${encodeURIComponent(searchQuery)}`, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return [];
+    const html = await res.text();
+    const match = html.match(/var ytInitialData = (\{.*?\});<\/script>/);
+    if (!match) return [];
+    const data = JSON.parse(match[1]);
+    const contents =
+      data.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+    const out: YouTubeCandidate[] = [];
+    for (const sec of contents) {
+      for (const item of sec.itemSectionRenderer?.contents || []) {
+        const v = item.videoRenderer;
+        if (!v?.videoId) continue;
+        out.push({
+          id: v.videoId,
+          title: v.title?.runs?.map((r: any) => r.text).join('') || '',
+          channel: v.ownerText?.runs?.map((r: any) => r.text).join('') || '',
+          durationSec: parseDurationLabelSec(v.lengthText?.simpleText),
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export async function resolveAudioStream(
   title: string,
-  artist = ''
+  artist = '',
+  options?: { forceRefresh?: boolean; durationMs?: number }
 ): Promise<{ streamUrl: string; durationMs: number } | { error: string }> {
-  const cacheKey = `${title.toLowerCase().trim()}::${artist.toLowerCase().trim()}`;
-  const cached = loadStreamCache()[cacheKey];
-  if (cached && cached.expiresAt > Date.now() + 60_000 && cached.streamUrl) {
-    return { streamUrl: cached.streamUrl, durationMs: cached.durationMs };
+  const cacheKey = streamCacheKey(title, artist);
+  if (!options?.forceRefresh) {
+    const cached = loadStreamCache()[cacheKey];
+    if (cached && cached.v === STREAM_CACHE_VERSION && cached.expiresAt > Date.now() + 60_000 && cached.streamUrl) {
+      return { streamUrl: cached.streamUrl, durationMs: cached.durationMs };
+    }
   }
 
   const ytdlp = getYtDlpPath();
@@ -281,9 +528,9 @@ export async function resolveAudioStream(
   }
 
   const cleanTitle = title.replace(/\s*\(From\s+[^)]+\)/gi, '').trim();
-  const baseQuery = `${cleanTitle} ${artist}`.trim();
+  const baseQuery = artist ? `${artist.trim()} - ${cleanTitle}` : cleanTitle;
 
-  const trySearch = async (searchExpr: string) => {
+  const extractByTarget = async (target: string) => {
     const { stdout } = await execFileAsync(
       ytdlp,
       [
@@ -295,7 +542,7 @@ export async function resolveAudioStream(
         'bestaudio[ext=m4a]/bestaudio/best',
         '--print',
         '%(id)s|||%(duration)s|||%(url)s',
-        searchExpr,
+        target,
       ],
       { timeout: 15000, maxBuffer: 4 * 1024 * 1024 }
     );
@@ -311,15 +558,61 @@ export async function resolveAudioStream(
     };
   };
 
+  const searchFlatViaYtDlp = async (searchExpr: string): Promise<YouTubeCandidate[]> => {
+    try {
+      const { stdout } = await execFileAsync(
+        ytdlp,
+        [
+          '--flat-playlist',
+          '--no-warnings',
+          '--print',
+          '%(id)s|||%(title)s|||%(channel)s|||%(uploader)s|||%(duration)s',
+          searchExpr,
+        ],
+        { timeout: 12000, maxBuffer: 4 * 1024 * 1024 }
+      );
+      return stdout
+        .trim()
+        .split('\n')
+        .map((line) => line.split('|||'))
+        .filter((parts) => parts.length >= 5 && parts[0])
+        .map((parts) => ({
+          id: parts[0].trim(),
+          title: parts[1]?.trim() || '',
+          channel: parts[2]?.trim() || '',
+          uploader: parts[3]?.trim() || '',
+          durationSec: parseFloat(parts[4] || '0') || 0,
+        }));
+    } catch {
+      return [];
+    }
+  };
+
   try {
-    const result =
-      (await trySearch(`ytsearch1:${baseQuery} audio`).catch(() => null)) ||
-      (await trySearch(`ytsearch1:${baseQuery}`).catch(() => null));
+    let result: { streamUrl: string; durationMs: number } | null = null;
+
+    let candidates = await fetchYouTubeSearchCandidates(baseQuery);
+    if (candidates.length === 0) {
+      candidates = await searchFlatViaYtDlp(`ytsearch5:${baseQuery}`);
+    }
+
+    const best = selectBestYouTubeCandidate(candidates, cleanTitle, artist, options?.durationMs || 0);
+    if (best?.id) {
+      result = await extractByTarget(`https://www.youtube.com/watch?v=${best.id}`).catch(() => null);
+    }
+
+    if (!result) {
+      result =
+        (await extractByTarget(`ytsearch1:${baseQuery} audio`).catch(() => null)) ||
+        (await extractByTarget(`ytsearch1:${cleanTitle} ${artist}`.trim()).catch(() => null));
+    }
+
     if (result) {
       saveStreamCache(cacheKey, {
         streamUrl: result.streamUrl,
         durationMs: result.durationMs,
-        expiresAt: Date.now() + 4 * 3600 * 1000,
+        expiresAt: computeStreamExpiryMs(result.streamUrl),
+        v: STREAM_CACHE_VERSION,
       });
       return result;
     }
@@ -443,7 +736,7 @@ export async function standalonePlayTrack(
   let durationMs = track.durationMs;
 
   if (!streamUrl) {
-    const resolved = await resolveAudioStream(track.name, track.artist);
+    const resolved = await resolveAudioStream(track.name, track.artist, { durationMs: track.durationMs });
     if ('error' in resolved) {
       return { success: false, error: resolved.error };
     }

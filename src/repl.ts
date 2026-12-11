@@ -289,7 +289,10 @@ export async function startRepl(): Promise<void> {
         }
 
         const spinner = createSpinner(`Searching and playing "${playTarget}"...`).start();
-        if (playTarget.startsWith('spotify:')) {
+        if (
+          playTarget.startsWith('spotify:') ||
+          /open\.spotify\.com\/(track|playlist|album)\//i.test(playTarget)
+        ) {
           const res = await playUriDetailed(playTarget);
           if (res.success) {
             spinner.succeed(`Playing: ${theme.primary(playTarget)}`);
