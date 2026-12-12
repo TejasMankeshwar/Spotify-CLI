@@ -256,6 +256,10 @@ end tell`;
 }
 
 export async function pause(): Promise<void> {
+  if (!(await isSpotifyRunning())) {
+    return;
+  }
+
   try {
     const cur = await getTrackInfo();
     if (cur && cur.id) {

@@ -161,9 +161,7 @@ function killFfplay(): void {
   const child = ffplayChild;
   ffplayChild = null;
   try {
-    if (playerState === 'paused') {
-      child.kill('SIGCONT');
-    }
+    child.kill('SIGCONT');
   } catch {}
   try {
     child.kill('SIGKILL');
@@ -187,7 +185,8 @@ async function startFfplayAt(
 
   const gen = typeof options?.generation === 'number' ? options.generation : ++playbackGeneration;
   killFfplay();
-  killOrphanedStandalonePlayers(process.pid);
+  const bridgePid = mediaBridge.getPid();
+  killOrphanedStandalonePlayers(process.pid, bridgePid ? [bridgePid] : undefined);
   basePosMs = Math.max(0, positionMs);
   const posSec = Math.floor(basePosMs / 1000);
   const args = buildFfplayArgs(currentTrack.streamUrl, posSec, volume);
@@ -721,6 +720,15 @@ process.on('SIGTERM', () => {
 process.on('SIGINT', () => {
   cleanup();
   process.exit(0);
+});
+process.on('SIGHUP', () => {
+  cleanup();
+  process.exit(0);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[uncaughtException]', err);
+  cleanup();
+  process.exit(1);
 });
 
 server.listen(0, '127.0.0.1', () => {

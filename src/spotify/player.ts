@@ -113,6 +113,8 @@ async function syncIfSpotifyAppOpen(handoff = true): Promise<boolean> {
       const st = standaloneRunning ? await standalone.standaloneGetState() : null;
       if (standaloneRunning) {
         await standalone.stopStandaloneDaemon();
+      } else {
+        standalone.killOrphanedStandalonePlayers();
       }
 
       const activeCliTrack = st || (needsSessionHandoff && session
@@ -159,6 +161,10 @@ async function syncIfSpotifyAppOpen(handoff = true): Promise<boolean> {
       standalone.releaseHandoffLock();
     }
     return true;
+  }
+
+  if (handoff) {
+    standalone.killOrphanedStandalonePlayers();
   }
 
   if (cfg.volumeDirtyForApp && typeof cfg.volume === 'number') {
@@ -547,10 +553,16 @@ export async function pause(): Promise<boolean> {
   const engine = await getActivePlaybackEngine();
   if (engine === 'applescript') {
     await applescript.pause();
+    standalone.killOrphanedStandalonePlayers();
     return true;
   }
 
-  return standalone.standalonePause();
+  const ok = await standalone.standalonePause();
+  if (!ok) {
+    const killed = standalone.killOrphanedStandalonePlayers();
+    return killed > 0;
+  }
+  return true;
 }
 
 export async function togglePlay(): Promise<boolean> {
@@ -825,3 +837,54 @@ export {
   isStandaloneRunning,
   isStandaloneSupported,
 } from './standalone.ts';
+
+let shutdownPromise: Promise<{ stoppedStandalone: boolean; pausedSpotifyApp: boolean }> | null = null;
+
+/**
+ * Cleanly stops all CLI-managed audio/background processes (standalone worker,
+ * ffplay, MediaBridge helper, librespot) and pauses Spotify Desktop App if open.
+ */
+export async function shutdownCliSession(): Promise<{ stoppedStandalone: boolean; pausedSpotifyApp: boolean }> {
+  if (shutdownPromise) return shutdownPromise;
+
+  shutdownPromise = (async () => {
+    let stoppedStandalone = false;
+    let pausedSpotifyApp = false;
+
+    try {
+      if (standalone.isStandaloneRunning()) {
+        await standalone.stopStandaloneDaemon();
+        stoppedStandalone = true;
+      }
+    } catch {}
+
+    try {
+      stopLibrespotDaemon();
+    } catch {}
+
+    try {
+      const killed = standalone.killOrphanedStandalonePlayers();
+      if (killed > 0) stoppedStandalone = true;
+    } catch {}
+
+    try {
+      standalone.releaseHandoffLock();
+    } catch {}
+
+    try {
+      if (await applescript.isSpotifyRunning()) {
+        const track = await applescript.getTrackInfo();
+        if (!track || track.state === 'playing') {
+          await applescript.pause();
+          pausedSpotifyApp = true;
+        }
+      }
+    } catch {}
+
+    return { stoppedStandalone, pausedSpotifyApp };
+  })().finally(() => {
+    shutdownPromise = null;
+  });
+
+  return shutdownPromise;
+}

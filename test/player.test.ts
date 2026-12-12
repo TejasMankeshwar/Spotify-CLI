@@ -12,9 +12,20 @@ import { parseLyricsMode } from '../src/spotify/lyrics.ts';
 import { computeChunkState, prepareLyricsLines } from '../src/ui/dynamic-lyrics.ts';
 import { containsIndic, containsUrdu, transliterateIndic, transliterateUrdu, transliterateLyrics } from '../src/spotify/transliterate.ts';
 import { getDaemonStatus, isLibrespotInstalled, startLibrespotDaemon } from '../src/spotify/daemon.ts';
-import { getActivePlaybackEngine, isHeadlessReady, play, playUriDetailed, playSearch, getStandaloneStatus, isStandaloneSupported, getHeadlessMode, setHeadlessMode } from '../src/spotify/player.ts';
+import {
+  getActivePlaybackEngine,
+  isHeadlessReady,
+  play,
+  playUriDetailed,
+  playSearch,
+  getStandaloneStatus,
+  isStandaloneSupported,
+  getHeadlessMode,
+  setHeadlessMode,
+  shutdownCliSession,
+} from '../src/spotify/player.ts';
 import { formatMs, webPlayDetailed } from '../src/spotify/web-player.ts';
-import { parseMediaBridgeCommand } from '../src/spotify/media-bridge.ts';
+import { parseMediaBridgeCommand, MacMediaBridge } from '../src/spotify/media-bridge.ts';
 import {
   toPerceptualGain,
   isNaturalTrackEnd,
@@ -24,6 +35,7 @@ import {
   acquireHandoffLock,
   isHandoffInProgress,
   releaseHandoffLock,
+  shouldKillOrphanedProcess,
 } from '../src/spotify/standalone.ts';
 import type { TrackInfo, LyricsResult, LyricLine } from '../src/spotify/types.ts';
 
@@ -733,6 +745,40 @@ test('parseMediaBridgeCommand validates AirPods and macOS MediaRemote trigger me
   });
   assert.equal(parseMediaBridgeCommand('invalid json'), null);
   assert.equal(parseMediaBridgeCommand('{"cmd":"unknown"}'), null);
+});
+
+test('shouldKillOrphanedProcess preserves active worker MediaBridge while reaping orphans', () => {
+  const workerPid = 42000;
+  const bridgePid = 42005;
+  const bridgeCmd = '/Users/me/.config/spotify-cli/bin/SpotifyCLI.app/Contents/MacOS/spotify-cli-media';
+  const ffplayCmd = '/opt/homebrew/bin/ffplay -nodisp -af loudnorm=I=-14:TP=-1.5:LRA=11 https://example.com';
+
+  assert.equal(shouldKillOrphanedProcess(workerPid, 1, 'node standalone-worker.ts', workerPid, [bridgePid], 99999), null);
+  assert.equal(shouldKillOrphanedProcess(bridgePid, workerPid, bridgeCmd, workerPid, [bridgePid], 99999), null);
+  assert.equal(shouldKillOrphanedProcess(42006, workerPid, bridgeCmd, workerPid, undefined, 99999), null);
+
+  assert.equal(shouldKillOrphanedProcess(43001, 1, bridgeCmd, workerPid, [bridgePid], 99999), 'SIGTERM');
+  assert.equal(shouldKillOrphanedProcess(43002, 1, ffplayCmd, workerPid, [bridgePid], 99999), 'SIGKILL');
+  assert.equal(shouldKillOrphanedProcess(43003, 1, 'node /path/standalone-worker.ts', workerPid, [bridgePid], 99999), 'SIGTERM');
+
+  assert.equal(shouldKillOrphanedProcess(43004, 1, '/opt/homebrew/bin/ffplay preview.mp3', workerPid, [bridgePid], 99999), null);
+});
+
+test('MacMediaBridge absorbs EPIPE/closed child pipe without throwing', async () => {
+  const bridge = new MacMediaBridge(() => {});
+  await bridge.update({ state: 'stopped' });
+  bridge.stop();
+  assert.equal(bridge.getPid(), undefined);
+});
+
+test('shutdownCliSession cleans up cleanly without throwing', async () => {
+  const origSession = loadLastSession();
+  const res = await shutdownCliSession();
+  assert.equal(typeof res.stoppedStandalone, 'boolean');
+  assert.equal(typeof res.pausedSpotifyApp, 'boolean');
+  if (origSession) {
+    saveLastSession(origSession);
+  }
 });
 
 

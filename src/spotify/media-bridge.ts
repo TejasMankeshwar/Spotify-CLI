@@ -330,6 +330,10 @@ export class MacMediaBridge {
     this.onCommand = onCommand;
   }
 
+  getPid(): number | undefined {
+    return this.child?.pid;
+  }
+
   async update(payload: NowPlayingPayload): Promise<void> {
     this.latestPayload = payload;
     if (process.platform !== 'darwin') return;
@@ -344,6 +348,22 @@ export class MacMediaBridge {
 
         const child = spawn(binPath, [], { stdio: ['pipe', 'pipe', 'ignore'] });
         this.child = child;
+        // Absorb pipe/process errors (e.g. EPIPE if helper exits mid-write) so worker never crashes
+        child.on('error', () => {
+          if (this.child === child) {
+            this.child = null;
+          }
+        });
+        child.stdin?.on('error', () => {
+          if (this.child === child) {
+            this.child = null;
+          }
+        });
+        child.stdin?.on('close', () => {
+          if (this.child === child) {
+            this.child = null;
+          }
+        });
         let buffer = '';
         child.stdout?.on('data', (chunk) => {
           buffer += chunk.toString();
@@ -368,9 +388,18 @@ export class MacMediaBridge {
       }
     }
 
-    if (this.child?.stdin?.writable && this.latestPayload) {
+    const activeChild = this.child;
+    if (
+      activeChild &&
+      !activeChild.killed &&
+      activeChild.exitCode === null &&
+      activeChild.stdin?.writable &&
+      !activeChild.stdin.destroyed &&
+      this.latestPayload &&
+      this.latestPayload.state !== 'stopped'
+    ) {
       try {
-        this.child.stdin.write(JSON.stringify(this.latestPayload) + '\n');
+        activeChild.stdin.write(JSON.stringify(this.latestPayload) + '\n', () => {});
       } catch {}
     }
   }

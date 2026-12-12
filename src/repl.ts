@@ -36,6 +36,7 @@ import {
   stopStandaloneDaemon,
   getHeadlessMode,
   setHeadlessMode,
+  shutdownCliSession,
 } from './spotify/player.ts';
 import { fetchLyrics, parseLyricsMode } from './spotify/lyrics.ts';
 import { getSpotifyApiToken } from './spotify/search.ts';
@@ -165,7 +166,6 @@ export async function startRepl(): Promise<void> {
       case 'quit':
       case ':q':
       case 'q':
-        process.stdout.write(`  ${theme.muted('Goodbye!')}\n\n`);
         return false;
 
       case '/clear':
@@ -396,8 +396,12 @@ export async function startRepl(): Promise<void> {
       case 'pause':
       case 'stop': {
         const spinner = createSpinner('Pausing playback...').start();
-        await pause();
-        spinner.succeed('Playback paused.');
+        const ok = await pause();
+        if (ok) {
+          spinner.succeed('Playback paused.');
+        } else {
+          spinner.info('No active playback to pause.');
+        }
         return true;
       }
 
@@ -419,7 +423,11 @@ export async function startRepl(): Promise<void> {
       case 'skip':
       case 'forward': {
         const spinner = createSpinner('Skipping to next track...').start();
-        await next();
+        const ok = await next();
+        if (!ok) {
+          spinner.fail('Could not skip to next track.');
+          return true;
+        }
         spinner.succeed('Skipped.');
         await new Promise((r) => setTimeout(r, 350));
         const info = await getTrackInfo();
@@ -437,7 +445,11 @@ export async function startRepl(): Promise<void> {
       case 'previous':
       case 'back': {
         const spinner = createSpinner('Going to previous track...').start();
-        await previous();
+        const ok = await previous();
+        if (!ok) {
+          spinner.fail('Could not go to previous track.');
+          return true;
+        }
         spinner.succeed('Previous track.');
         await new Promise((r) => setTimeout(r, 350));
         const info = await getTrackInfo();
@@ -796,32 +808,79 @@ export async function startRepl(): Promise<void> {
   };
   scheduleReplSync();
 
-  while (true) {
-    if (!rl) {
-      reopenRepl();
+  let isShuttingDown = false;
+  let shutdownPromise: Promise<void> | null = null;
+  let goodbyePrinted = false;
+
+  const performExitCleanup = () => {
+    if (!shutdownPromise) {
+      isShuttingDown = true;
+      replSyncStopped = true;
+      if (replSyncTimer) {
+        clearTimeout(replSyncTimer);
+        replSyncTimer = null;
+      }
+      if (process.stdin.isTTY) {
+        try {
+          process.stdin.setRawMode(false);
+        } catch {}
+      }
+      cursor.show();
+      closeRepl();
+      shutdownPromise = shutdownCliSession()
+        .then(() => {})
+        .catch(() => {});
     }
-    const theme = getTheme();
-    cursor.show();
-    const promptStr = `  ${theme.primary(theme.symbol)} ${theme.secondary('spotify')} ${theme.muted(theme.promptSymbol)} `;
-    try {
-      const answer = await rl.question(promptStr);
-      const shouldContinue = await handleCommand(answer);
-      if (!shouldContinue) {
+    return shutdownPromise;
+  };
+
+  const onExitSignal = () => {
+    if (isShuttingDown) return;
+    process.stdout.write('\n');
+    performExitCleanup().finally(() => {
+      if (!goodbyePrinted) {
+        goodbyePrinted = true;
+        process.stdout.write(`  ${getTheme().muted('Goodbye!')}\n\n`);
+      }
+      process.exit(0);
+    });
+  };
+
+  process.on('SIGINT', onExitSignal);
+  process.on('SIGTERM', onExitSignal);
+  process.on('SIGHUP', onExitSignal);
+
+  try {
+    while (!isShuttingDown) {
+      if (!rl) {
+        reopenRepl();
+      }
+      const theme = getTheme();
+      cursor.show();
+      const promptStr = `  ${theme.primary(theme.symbol)} ${theme.secondary('spotify')} ${theme.muted(theme.promptSymbol)} `;
+      try {
+        const answer = await rl.question(promptStr);
+        if (isShuttingDown) break;
+        const shouldContinue = await handleCommand(answer);
+        if (!shouldContinue) {
+          break;
+        }
+      } catch {
+        // Ctrl+C / Ctrl+D in readline question
+        if (!isShuttingDown) {
+          process.stdout.write('\n');
+        }
         break;
       }
-    } catch {
-      // Ctrl+C in readline question
-      process.stdout.write('\n');
-      break;
     }
-  }
-
-  replSyncStopped = true;
-  if (replSyncTimer) {
-    clearTimeout(replSyncTimer);
-    replSyncTimer = null;
-  }
-  if (rl) {
-    rl.close();
+  } finally {
+    process.removeListener('SIGINT', onExitSignal);
+    process.removeListener('SIGTERM', onExitSignal);
+    process.removeListener('SIGHUP', onExitSignal);
+    await performExitCleanup();
+    if (!goodbyePrinted) {
+      goodbyePrinted = true;
+      process.stdout.write(`  ${getTheme().muted('Goodbye!')}\n\n`);
+    }
   }
 }

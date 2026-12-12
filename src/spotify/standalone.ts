@@ -775,33 +775,67 @@ async function daemonRequest<T = any>(
 }
 
 /**
+ * Returns the kill signal for a CLI-owned process entry if it is orphaned,
+ * or null if it belongs to the active worker/caller or is unrelated.
+ */
+export function shouldKillOrphanedProcess(
+  pid: number,
+  ppid: number,
+  cmd: string,
+  excludeWorkerPid?: number,
+  extraExcludePids?: number[],
+  selfPid = process.pid
+): 'SIGKILL' | 'SIGTERM' | null {
+  if (!Number.isFinite(pid) || pid <= 0 || pid === selfPid) return null;
+  if (typeof excludeWorkerPid === 'number' && excludeWorkerPid > 0 && pid === excludeWorkerPid) {
+    return null;
+  }
+  if (extraExcludePids && extraExcludePids.includes(pid)) {
+    return null;
+  }
+
+  const isWorker = cmd.includes('standalone-worker.ts');
+  const isCliFfplay = cmd.includes('ffplay') && cmd.includes('loudnorm=I=-14:TP=-1.5:LRA=11');
+  const isMediaBridge = cmd.includes('spotify-cli-media');
+
+  // Never kill an active worker's own MediaBridge helper child process
+  if (typeof excludeWorkerPid === 'number' && excludeWorkerPid > 0 && ppid === excludeWorkerPid && isMediaBridge) {
+    return null;
+  }
+
+  if (isCliFfplay) return 'SIGKILL';
+  if (isWorker || isMediaBridge) return 'SIGTERM';
+  return null;
+}
+
+/**
  * Terminates any stray standalone-worker or orphaned CLI ffplay processes
  * so two tracks can never play simultaneously in total headless mode.
  */
-export function killOrphanedStandalonePlayers(excludeWorkerPid?: number): void {
+export function killOrphanedStandalonePlayers(excludeWorkerPid?: number, extraExcludePids?: number[]): number {
+  let killed = 0;
   try {
-    const out = execSync('ps -ax -o pid=,command=', { encoding: 'utf8' });
+    const out = execSync('ps -ax -o pid=,ppid=,command=', { encoding: 'utf8' });
     for (const line of out.split('\n')) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      const spaceIdx = trimmed.indexOf(' ');
-      if (spaceIdx <= 0) continue;
-      const pid = parseInt(trimmed.slice(0, spaceIdx), 10);
-      const cmd = trimmed.slice(spaceIdx + 1);
-      if (!Number.isFinite(pid) || pid <= 0 || pid === process.pid || pid === excludeWorkerPid) continue;
-      const isWorker = cmd.includes('standalone-worker.ts');
-      const isCliFfplay = cmd.includes('ffplay') && cmd.includes('loudnorm=I=-14:TP=-1.5:LRA=11');
-      const isMediaBridge = cmd.includes('spotify-cli-media');
-      if (isWorker || isCliFfplay || isMediaBridge) {
+      const match = trimmed.match(/^(\d+)\s+(\d+)\s+(.*)$/);
+      if (!match) continue;
+      const pid = parseInt(match[1], 10);
+      const ppid = parseInt(match[2], 10);
+      const signal = shouldKillOrphanedProcess(pid, ppid, match[3], excludeWorkerPid, extraExcludePids);
+      if (signal) {
         try {
           process.kill(pid, 'SIGCONT');
         } catch {}
         try {
-          process.kill(pid, isCliFfplay ? 'SIGKILL' : 'SIGTERM');
+          process.kill(pid, signal);
+          killed++;
         } catch {}
       }
     }
   } catch {}
+  return killed;
 }
 
 export async function ensureStandaloneDaemon(): Promise<StandaloneDaemonInfo | null> {
