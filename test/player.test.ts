@@ -8,6 +8,7 @@ import { parseVolumeInput, parseSeekInput } from '../src/spotify/applescript.ts'
 import { searchTracks, resolveSpotifyUri, parseSpotifyContextUri } from '../src/spotify/search.ts';
 import { loadTrackCache, loadLastSession, saveLastSession, loadConfig, saveConfig } from '../src/config.ts';
 import { renderBanner, applyGradient, DEFAULT_GRADIENT_STOPS } from '../src/ui/banner.ts';
+import { formatLiveActionFooter } from '../src/ui/spinner.ts';
 import { parseLyricsMode } from '../src/spotify/lyrics.ts';
 import { computeChunkState, prepareLyricsLines } from '../src/ui/dynamic-lyrics.ts';
 import { containsIndic, containsUrdu, transliterateIndic, transliterateUrdu, transliterateLyrics } from '../src/spotify/transliterate.ts';
@@ -779,6 +780,37 @@ test('shutdownCliSession cleans up cleanly without throwing', async () => {
   if (origSession) {
     saveLastSession(origSession);
   }
+});
+
+test('stepQueueIndex honors valid preferredShuffleNext for pre-warmed skips', () => {
+  const history: number[] = [];
+  const forward: number[] = [];
+  const picked = stepQueueIndex(10, 2, 1, true, history, forward, 7);
+  assert.equal(picked, 7);
+  assert.deepEqual(history, [2]);
+
+  // Ignores out-of-range or same-index preference
+  const fallback = stepQueueIndex(5, 2, 1, true, [], [], 2);
+  assert.notEqual(fallback, 2);
+});
+
+test('formatLiveActionFooter renders spinner + elapsed time when busy and idle hints otherwise', () => {
+  const idle = stripAnsi(formatLiveActionFooter(null, 0, '[Space: Play/Pause]'));
+  assert.ok(idle.includes('[Space: Play/Pause]'));
+
+  const busy = stripAnsi(
+    formatLiveActionFooter(
+      { label: 'Skipping to next track…', startedAt: Date.now() - 1300, tone: 'busy' },
+      1,
+      '[Space: Play/Pause]'
+    )
+  );
+  assert.ok(busy.includes('⠙'));
+  assert.ok(busy.includes('Skipping to next track…'));
+  assert.ok(/\(\d+\.\ds\)/.test(busy));
+
+  const err = stripAnsi(formatLiveActionFooter({ label: 'No next track', startedAt: Date.now(), tone: 'err' }, 0, 'idle'));
+  assert.ok(err.includes('✖') && err.includes('No next track'));
 });
 
 

@@ -1,7 +1,40 @@
 import { getTheme } from '../theme.ts';
 import { cursor } from './ansi.ts';
 
-const BRAILLE_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+export const BRAILLE_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+export interface LiveActionStatus {
+  label: string;
+  startedAt: number;
+  tone?: 'busy' | 'ok' | 'err';
+}
+
+/**
+ * Formats a live single-line backend status footer (with spinner and elapsed seconds
+ * when an async operation takes >= 500ms), falling back to idle key hints.
+ */
+export function formatLiveActionFooter(
+  status: LiveActionStatus | null,
+  spinnerIdx: number,
+  idleHint: string
+): string {
+  const theme = getTheme();
+  if (!status) {
+    return `  ${theme.muted(idleHint)}`;
+  }
+
+  if (status.tone === 'err') {
+    return `  ${theme.paused('✖')} ${theme.paused(status.label)}`;
+  }
+  if (status.tone === 'ok') {
+    return `  ${theme.playing('✔')} ${theme.text(status.label)}`;
+  }
+
+  const frame = theme.primary(BRAILLE_FRAMES[spinnerIdx % BRAILLE_FRAMES.length]);
+  const elapsedMs = Date.now() - status.startedAt;
+  const elapsed = elapsedMs >= 500 ? ` ${theme.muted(`(${(elapsedMs / 1000).toFixed(1)}s)`)}` : '';
+  return `  ${frame} ${theme.accent(status.label)}${elapsed}`;
+}
 
 export class Spinner {
   private timer: NodeJS.Timeout | null = null;

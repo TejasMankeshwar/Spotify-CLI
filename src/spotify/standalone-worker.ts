@@ -43,6 +43,8 @@ let queue: StandaloneTrackMeta[] = [];
 let queueIndex = 0;
 let historyStack: number[] = [];
 let forwardStack: number[] = [];
+let plannedShuffleNextIndex: number | null = null;
+const prewarmingTracks = new WeakSet<StandaloneTrackMeta>();
 let basePosMs = 0;
 let startedAtMs = 0;
 let recoveryAttempts = 0;
@@ -168,6 +170,47 @@ function killFfplay(): void {
   } catch {}
 }
 
+function prewarmTrackStream(item: StandaloneTrackMeta | undefined): void {
+  if (!item || item.streamUrl || prewarmingTracks.has(item)) return;
+  prewarmingTracks.add(item);
+  resolveAudioStream(item.name, item.artist, { durationMs: item.durationMs })
+    .then((res) => {
+      if (!('error' in res)) {
+        item.streamUrl = res.streamUrl;
+        if (!item.durationMs && res.durationMs) {
+          item.durationMs = res.durationMs;
+        }
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      prewarmingTracks.delete(item);
+    });
+}
+
+function getOrPlanNextIndex(): number {
+  if (queue.length <= 1) return 0;
+  if (forwardStack.length > 0) {
+    return forwardStack[forwardStack.length - 1];
+  }
+  if (isShuffling) {
+    if (
+      plannedShuffleNextIndex === null ||
+      plannedShuffleNextIndex < 0 ||
+      plannedShuffleNextIndex >= queue.length ||
+      plannedShuffleNextIndex === queueIndex
+    ) {
+      let pick = queueIndex;
+      for (let i = 0; i < 4 && pick === queueIndex; i++) {
+        pick = Math.floor(Math.random() * queue.length);
+      }
+      plannedShuffleNextIndex = pick;
+    }
+    return plannedShuffleNextIndex;
+  }
+  return (queueIndex + 1) % queue.length;
+}
+
 async function startFfplayAt(
   positionMs: number,
   options?: { preserveRecoveryCount?: boolean; generation?: number }
@@ -215,21 +258,11 @@ async function startFfplayAt(
   persistSession();
   syncMediaBridge();
 
-  // Pre-warm next track's stream URL in background for instant skipping
+  // Pre-warm upcoming next and previous tracks in background for instant skipping
   if (queue.length > 1) {
-    const nextIdx = (queueIndex + 1) % queue.length;
-    const nextItem = queue[nextIdx];
-    if (nextItem && !nextItem.streamUrl) {
-      resolveAudioStream(nextItem.name, nextItem.artist, { durationMs: nextItem.durationMs })
-        .then((res) => {
-          if (!('error' in res)) {
-            nextItem.streamUrl = res.streamUrl;
-            if (!nextItem.durationMs && res.durationMs) {
-              nextItem.durationMs = res.durationMs;
-            }
-          }
-        })
-        .catch(() => {});
+    prewarmTrackStream(queue[getOrPlanNextIndex()]);
+    if (historyStack.length > 0) {
+      prewarmTrackStream(queue[historyStack[historyStack.length - 1]]);
     }
   }
 
@@ -398,13 +431,16 @@ async function previousTrack(): Promise<boolean> {
 async function advanceQueue(delta: number): Promise<boolean> {
   if (queue.length === 0) return false;
   const gen = ++playbackGeneration;
+  const preferredShuffle = delta > 0 ? plannedShuffleNextIndex : null;
+  plannedShuffleNextIndex = null;
   queueIndex = stepQueueIndex(
     queue.length,
     queueIndex,
     delta,
     isShuffling,
     historyStack,
-    forwardStack
+    forwardStack,
+    preferredShuffle
   );
 
   const nextMeta = queue[queueIndex];
@@ -486,6 +522,7 @@ const server = http.createServer(async (req, res) => {
     currentTrack = meta;
     historyStack = [];
     forwardStack = [];
+    plannedShuffleNextIndex = null;
     if (Array.isArray(body.queue) && body.queue.length > 0) {
       queue = body.queue;
       const idx = queue.findIndex((item) => item.id === meta.id || (item.name === meta.name && item.artist === meta.artist));
@@ -575,6 +612,10 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && url === '/shuffle') {
     const body = await readJsonBody(req);
     isShuffling = body.enabled !== undefined ? Boolean(body.enabled) : !isShuffling;
+    plannedShuffleNextIndex = null;
+    if (queue.length > 1) {
+      prewarmTrackStream(queue[getOrPlanNextIndex()]);
+    }
     saveConfig({ isShuffling, settingsDirtyForApp: true });
     return sendJson(res, 200, { success: true, isShuffling });
   }

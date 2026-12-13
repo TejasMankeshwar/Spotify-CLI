@@ -29,7 +29,8 @@ export function stepQueueIndex(
   delta: number,
   isShuffling: boolean,
   historyStack: number[],
-  forwardStack: number[]
+  forwardStack: number[],
+  preferredShuffleNext?: number | null
 ): number {
   if (queueLength <= 0) return 0;
   if (queueLength === 1) return 0;
@@ -59,6 +60,14 @@ export function stepQueueIndex(
   }
 
   if (isShuffling) {
+    if (
+      typeof preferredShuffleNext === 'number' &&
+      preferredShuffleNext >= 0 &&
+      preferredShuffleNext < queueLength &&
+      preferredShuffleNext !== currentIndex
+    ) {
+      return preferredShuffleNext;
+    }
     let nextIdx = currentIndex;
     for (let i = 0; i < 4 && nextIdx === currentIndex; i++) {
       nextIdx = Math.floor(Math.random() * queueLength);

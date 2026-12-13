@@ -408,7 +408,9 @@ export async function startRepl(): Promise<void> {
       case '/toggle':
       case 'toggle':
       case ' ': {
+        const spinner = createSpinner('Toggling playback...').start();
         await togglePlay();
+        spinner.stop();
         const info = await getTrackInfo();
         if (info) {
           process.stdout.write(`  ${renderCompactTicker(info)}\n\n`);
@@ -480,10 +482,12 @@ export async function startRepl(): Promise<void> {
         }
 
         const instruction = parseVolumeInput(args);
+        const spinner = createSpinner('Adjusting volume...').start();
         const newVol =
           instruction.type === 'adjust'
             ? await adjustVolume(instruction.delta)
             : await setVolume(instruction.value);
+        spinner.stop();
 
         process.stdout.write(`  🔊 Volume set to ${theme.primary(`${newVol}%`)}\n\n`);
         return true;
@@ -497,8 +501,10 @@ export async function startRepl(): Promise<void> {
         }
 
         const instruction = parseSeekInput(args);
+        const spinner = createSpinner('Seeking playback...').start();
         if (instruction.type === 'relative') {
           const res = await seekRelative(instruction.delta);
+          spinner.stop();
           const signStr = instruction.delta >= 0 ? `+${formatTime(instruction.delta)}` : `-${formatTime(Math.abs(instruction.delta))}`;
           const durSuffix = res.durationSec > 0 ? ` / ${res.durationFormatted}` : '';
           process.stdout.write(
@@ -506,6 +512,7 @@ export async function startRepl(): Promise<void> {
           );
         } else {
           const res = await seek(instruction.target);
+          spinner.stop();
           const durSuffix = res.durationSec > 0 ? ` / ${res.durationFormatted}` : '';
           process.stdout.write(
             `  ${theme.primary(theme.symbol)} Jumped to ${theme.text(res.positionFormatted)}${theme.muted(durSuffix)}\n\n`

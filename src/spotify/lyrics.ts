@@ -378,44 +378,75 @@ async function tryLyricsOvh(track: string, artist: string): Promise<LyricsResult
   }
 }
 
+const LYRICS_CACHE_MAX = 100;
+const lyricsMemoryCache = new Map<string, LyricsResult | null>();
+
+function lyricsCacheKey(trackName: string, artistName: string): string {
+  return `${trackName.toLowerCase().trim()}::${artistName.toLowerCase().trim()}`;
+}
+
 async function fetchRawLyrics(trackName: string, artistName: string): Promise<LyricsResult | null> {
   const cleanTrack = cleanTrackTitle(trackName);
   const cleanArtist = cleanArtistName(artistName);
+  const hasCleanedVariant = cleanTrack !== trackName || cleanArtist !== artistName;
 
-  // Strategy 1: Check LRCLIB for synced time-coded lyrics
-  let lrclib = await tryLrclib(cleanTrack, cleanArtist);
-  if (lrclib && lrclib.synced && lrclib.lines.length > 0) return lrclib;
+  // Strategy 1: Check LRCLIB (clean + raw in parallel when different) for synced time-coded lyrics
+  const lrclibResults = await Promise.all([
+    tryLrclib(cleanTrack, cleanArtist),
+    hasCleanedVariant ? tryLrclib(trackName, artistName) : Promise.resolve(null),
+  ]);
+  const lrclibSynced = lrclibResults.find((r) => r && r.synced && r.lines.length > 0);
+  if (lrclibSynced) return lrclibSynced;
+  const lrclibPlain = lrclibResults.find((r) => r && r.lines.length > 0) || null;
 
-  if (cleanTrack !== trackName || cleanArtist !== artistName) {
-    lrclib = await tryLrclib(trackName, artistName);
-    if (lrclib && lrclib.synced && lrclib.lines.length > 0) return lrclib;
-  }
+  // Strategy 2 & 3: Query NetEase (synced) and Genius (rich catalog fallback) in parallel
+  const [netEaseClean, netEaseRaw, geniusCleanArtist, geniusCleanTitle] = await Promise.all([
+    tryNetEase(cleanTrack, cleanArtist),
+    hasCleanedVariant ? tryNetEase(trackName, artistName) : Promise.resolve(null),
+    tryGenius(cleanTrack, cleanArtist),
+    tryGenius(cleanTrack, ''),
+  ]);
 
-  // Strategy 2: Check NetEase for synced time-coded lyrics
-  const netEase = (await tryNetEase(cleanTrack, cleanArtist)) || (await tryNetEase(trackName, artistName));
-  if (netEase && netEase.synced && netEase.lines.length > 0) return netEase;
+  const netEase =
+    (netEaseClean && netEaseClean.synced && netEaseClean.lines.length > 0 ? netEaseClean : null) ||
+    (netEaseRaw && netEaseRaw.synced && netEaseRaw.lines.length > 0 ? netEaseRaw : null);
+  if (netEase) return netEase;
 
-  // Strategy 3: Check Genius (Comprehensive database for regional, Bollywood, indie, non-popular tracks)
   const genius =
-    (await tryGenius(cleanTrack, cleanArtist)) ||
-    (await tryGenius(cleanTrack, '')) ||
-    (await tryGenius(trackName, artistName));
+    (geniusCleanArtist && geniusCleanArtist.lines.length > 0 ? geniusCleanArtist : null) ||
+    (geniusCleanTitle && geniusCleanTitle.lines.length > 0 ? geniusCleanTitle : null) ||
+    (hasCleanedVariant ? await tryGenius(trackName, artistName) : null);
   if (genius && genius.lines.length > 0) return genius;
 
   // Strategy 4: Fallback to LRCLIB plain lyrics if found earlier
-  if (lrclib && lrclib.lines.length > 0) return lrclib;
+  if (lrclibPlain) return lrclibPlain;
 
   // Strategy 5: Fallback to lyrics.ovh
-  const ovh = (await tryLyricsOvh(cleanTrack, cleanArtist)) || (await tryLyricsOvh(trackName, artistName));
-  if (ovh && ovh.lines.length > 0) return ovh;
+  const [ovhClean, ovhRaw] = await Promise.all([
+    tryLyricsOvh(cleanTrack, cleanArtist),
+    hasCleanedVariant ? tryLyricsOvh(trackName, artistName) : Promise.resolve(null),
+  ]);
+  const ovh = (ovhClean && ovhClean.lines.length > 0 ? ovhClean : null) || (ovhRaw && ovhRaw.lines.length > 0 ? ovhRaw : null);
+  if (ovh) return ovh;
 
   return null;
 }
 
 export async function fetchLyrics(trackName: string, artistName: string): Promise<LyricsResult | null> {
-  const result = await fetchRawLyrics(trackName, artistName);
-  if (!result) return null;
-  return transliterateLyrics(result);
+  const key = lyricsCacheKey(trackName, artistName);
+  if (lyricsMemoryCache.has(key)) {
+    return lyricsMemoryCache.get(key) ?? null;
+  }
+
+  const raw = await fetchRawLyrics(trackName, artistName);
+  const result = raw ? transliterateLyrics(raw) : null;
+
+  if (lyricsMemoryCache.size >= LYRICS_CACHE_MAX) {
+    const oldestKey = lyricsMemoryCache.keys().next().value;
+    if (oldestKey !== undefined) lyricsMemoryCache.delete(oldestKey);
+  }
+  lyricsMemoryCache.set(key, result);
+  return result;
 }
 
 export type LyricsMode = 'full' | 'dynamic';
