@@ -77,13 +77,10 @@ async function syncIfSpotifyAppOpen(handoff = true): Promise<boolean> {
     await standalone.waitForHandoffCompletion(4500);
   }
 
-  const isRunning = await applescript.isSpotifyRunning();
-  if (!isRunning) return false;
+  const presence = await applescript.getSpotifyAppPresence();
+  if (!presence.running) return false;
 
-  const winCount = await applescript.getSpotifyWindowCount();
-  const launchedMinimized = await applescript.isSpotifyLaunchedMinimized();
-  const appTrack = await applescript.getTrackInfo({ skipSessionSave: true });
-  const appIsPlaying = appTrack?.state === 'playing';
+  const { windowCount: winCount, launchedMinimized, appIsPlaying } = presence;
   const standaloneActive = await standalone.isStandaloneActive();
 
   // Prioritize the open Spotify Desktop App whenever:

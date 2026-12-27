@@ -586,4 +586,33 @@ export async function searchTracks(
   return results;
 }
 
+/**
+ * Resolves a 30s preview audio URL from iTunes or Deezer when Spotify Web API
+ * returns `preview_url: null`.
+ */
+export async function resolvePreviewUrl(title: string, artist = ''): Promise<string | null> {
+  const primaryArtist = artist.split(',')[0].trim();
+  const cleanTitle = title.replace(/\s*\([^)]*\)/g, '').trim() || title.trim();
+  const query = `${cleanTitle} ${primaryArtist}`.trim();
+  if (!query) return null;
+
+  try {
+    const [itunes, deezer] = await Promise.all([
+      searchItunesApi(query, 4),
+      searchDeezerApi(query, 4),
+    ]);
+    const combined = [...itunes, ...deezer].filter((item) => Boolean(item.previewUrl));
+    if (combined.length === 0) return null;
+
+    const titleWord = cleanTitle.toLowerCase().split(/\s+/).find((w) => w.length >= 3);
+    if (titleWord) {
+      const matched = combined.find((c) => c.name.toLowerCase().includes(titleWord));
+      if (matched?.previewUrl) return matched.previewUrl;
+    }
+    return combined[0]?.previewUrl || null;
+  } catch {
+    return null;
+  }
+}
+
 

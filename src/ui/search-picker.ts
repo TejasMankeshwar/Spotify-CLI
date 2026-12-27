@@ -7,7 +7,8 @@ import { getTheme } from '../theme.ts';
 import { cursor, bold, dim, stringWidth } from './ansi.ts';
 import { getTrackInfo, pause, play, playUri, setVolume, isSpotifyRunning } from '../spotify/player.ts';
 import { runAppleScript } from '../spotify/applescript.ts';
-import { searchTracks, resolveSpotifyUri, type SearchResultItem } from '../spotify/search.ts';
+import { searchTracks, resolveSpotifyUri, resolvePreviewUrl, type SearchResultItem } from '../spotify/search.ts';
+import { getFfplayPath, resolveAudioStream, toPerceptualGain } from '../spotify/standalone-audio.ts';
 
 // Cache directory for downloaded preview audio files
 const PREVIEW_CACHE_DIR = path.join(os.tmpdir(), 'spotify_cli_previews');
@@ -53,10 +54,19 @@ export async function runSearchPicker(query: string): Promise<SearchResultItem |
     return null;
   }
 
-  // Pre-fetch preview files in background so audio is available immediately
+  // Pre-fetch 30s preview clips in background (including iTunes/Deezer fallback when Spotify previewUrl is null)
   items.forEach((item) => {
     if (item.previewUrl) {
       getLocalPreviewFile(item).catch(() => {});
+    } else {
+      resolvePreviewUrl(item.name, item.artist)
+        .then((url) => {
+          if (url) {
+            item.previewUrl = url;
+            return getLocalPreviewFile(item);
+          }
+        })
+        .catch(() => {});
     }
   });
 
@@ -298,7 +308,31 @@ end tell`;
         return;
       }
 
-      // 2. Fallback to 30s preview stream via afplay if URI not available
+      // 2. Total Headless / fallback preview: resolve 30s preview URL (afplay) or full stream (ffplay)
+      if (!item.previewUrl) {
+        const fetchedPreview = await resolvePreviewUrl(item.name, item.artist).catch(() => null);
+        if (fetchedPreview) item.previewUrl = fetchedPreview;
+        if (!isSpaceHeld) {
+          isPreviewLoading = false;
+          await restoreOriginalState();
+          return;
+        }
+      }
+
+      const targetVol = sessionOriginalTrack?.volume ?? 75;
+      const attachPreviewProc = (proc: ChildProcess) => {
+        previewProcess = proc;
+        isPreviewActive = true;
+        isPreviewLoading = false;
+        proc.on('error', () => {
+          if (previewProcess === proc) restoreOriginalState();
+        });
+        proc.on('exit', () => {
+          if (previewProcess === proc) restoreOriginalState();
+        });
+        draw();
+      };
+
       if (item.previewUrl) {
         const localFile = await getLocalPreviewFile(item);
         if (!isSpaceHeld) {
@@ -311,12 +345,40 @@ end tell`;
           if (sessionOriginalTrack?.wasPlaying) {
             await pause();
           }
-          previewProcess = spawn('afplay', [localFile]);
-          isPreviewActive = true;
+          const afVol = Math.max(0.08, Math.min(1, toPerceptualGain(targetVol) * 1.6));
+          const proc = spawn('afplay', ['-v', afVol.toFixed(3), localFile]);
+          attachPreviewProc(proc);
+
+          if (!isSpaceHeld) {
+            await restoreOriginalState();
+          }
+          return;
+        }
+      }
+
+      // 3. Fallback to standalone stream via ffplay if no 30s preview clip exists
+      const ffplay = getFfplayPath();
+      if (ffplay) {
+        const resolved = await resolveAudioStream(item.name, item.artist, { durationMs: item.durationMs }).catch(() => null);
+        if (!isSpaceHeld) {
           isPreviewLoading = false;
-          previewProcess.on('error', () => restoreOriginalState());
-          previewProcess.on('exit', () => restoreOriginalState());
-          draw();
+          await restoreOriginalState();
+          return;
+        }
+        if (resolved && !('error' in resolved) && isRunning) {
+          if (sessionOriginalTrack?.wasPlaying) {
+            await pause();
+          }
+          const proc = spawn(ffplay, [
+            '-nodisp',
+            '-autoexit',
+            '-loglevel',
+            'error',
+            '-af',
+            `volume=${toPerceptualGain(targetVol)}`,
+            resolved.streamUrl,
+          ]);
+          attachPreviewProc(proc);
 
           if (!isSpaceHeld) {
             await restoreOriginalState();
@@ -500,14 +562,14 @@ end tell`;
       if (str === ' ') {
         isSpaceHeld = true;
 
-        // Reset repeat heartbeat timer: OS key repeat sends ' ' every ~30-50ms while held.
-        // When user lifts finger, repeats cease, timer fires (300ms), and previous song resumes.
+        // Reset repeat heartbeat timer: OS key repeat sends ' ' while held.
+        // Use 450ms to accommodate macOS default InitialKeyRepeat delay without premature drop.
         if (spaceTimer) {
           clearTimeout(spaceTimer);
         }
         spaceTimer = setTimeout(() => {
           handleSpaceRelease();
-        }, 300);
+        }, 450);
 
         const item = items[selectedIndex];
         if (!isPreviewActive && !isPreviewLoading) {

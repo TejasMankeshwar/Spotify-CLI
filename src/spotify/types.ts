@@ -8,6 +8,7 @@ export interface TrackInfo {
   durationMs: number;
   durationFormatted: string;
   positionSec: number;
+  positionMs?: number;
   positionFormatted: string;
   progressPercent: number;
   volume: number;

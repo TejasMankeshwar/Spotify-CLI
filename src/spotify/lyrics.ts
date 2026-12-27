@@ -25,19 +25,27 @@ export function cleanArtistName(artist: string): string {
 }
 
 // 1. LRCLIB (Open synced and plain lyrics database)
-function parseSyncedLrc(rawLrc: string): LyricLine[] {
+export function parseSyncedLrc(rawLrc: string): LyricLine[] {
   const lines: LyricLine[] = [];
   const timeRegex = /^\[(\d{2}):(\d{2})\.(\d{2,3})\](.*)$/;
+  const offsetMatch = rawLrc.match(/^\[offset:\s*([+-]?\d+)\s*\]/im);
+  const offsetSec = offsetMatch ? parseInt(offsetMatch[1], 10) / 1000 : 0;
 
   for (const line of rawLrc.split('\n')) {
     const match = line.match(timeRegex);
     if (match) {
       const mins = parseInt(match[1], 10);
       const secs = parseInt(match[2], 10);
+      const fracStr = match[3];
+      const fracSec = fracStr.length === 2 ? parseInt(fracStr, 10) / 100 : parseInt(fracStr, 10) / 1000;
+      const timeSec = Math.max(0, mins * 60 + secs + fracSec - offsetSec);
+      const dispTotal = Math.floor(timeSec);
+      const dispMins = Math.floor(dispTotal / 60).toString().padStart(2, '0');
+      const dispSecs = (dispTotal % 60).toString().padStart(2, '0');
       const text = match[4].trim();
       lines.push({
-        timeSec: mins * 60 + secs,
-        timeFormatted: `${match[1]}:${match[2]}`,
+        timeSec,
+        timeFormatted: `${dispMins}:${dispSecs}`,
         text,
       });
     }
@@ -50,10 +58,11 @@ function isRomanScriptLyrics(text: string): boolean {
   return /[a-zA-Z]/.test(text) && !containsUrdu(text) && !containsIndic(text);
 }
 
-async function findLrclibRomanMatch(
+async function findLrclibBestMatch(
   track: string,
   artist: string,
   expectedDuration?: number,
+  requireRoman = false,
   requireSynced = false
 ): Promise<any | null> {
   try {
@@ -72,29 +81,23 @@ async function findLrclibRomanMatch(
     const list: any[] = await res.json();
     if (!Array.isArray(list)) return null;
 
+    const durationMatches = (item: any) =>
+      typeof expectedDuration !== 'number' ||
+      expectedDuration <= 0 ||
+      typeof item.duration !== 'number' ||
+      Math.abs(item.duration - expectedDuration) <= 6;
+
     for (const item of list) {
-      if (
-        typeof expectedDuration === 'number' &&
-        typeof item.duration === 'number' &&
-        Math.abs(item.duration - expectedDuration) > 4
-      ) {
-        continue;
-      }
-      if (item.syncedLyrics && isRomanScriptLyrics(item.syncedLyrics)) {
+      if (!durationMatches(item)) continue;
+      if (item.syncedLyrics && (!requireRoman || isRomanScriptLyrics(item.syncedLyrics))) {
         return item;
       }
     }
 
     if (!requireSynced) {
       for (const item of list) {
-        if (
-          typeof expectedDuration === 'number' &&
-          typeof item.duration === 'number' &&
-          Math.abs(item.duration - expectedDuration) > 4
-        ) {
-          continue;
-        }
-        if (item.plainLyrics && isRomanScriptLyrics(item.plainLyrics)) {
+        if (!durationMatches(item)) continue;
+        if (item.plainLyrics && (!requireRoman || isRomanScriptLyrics(item.plainLyrics))) {
           return item;
         }
       }
@@ -106,12 +109,19 @@ async function findLrclibRomanMatch(
   }
 }
 
-async function tryLrclib(track: string, artist: string): Promise<LyricsResult | null> {
+async function tryLrclib(
+  track: string,
+  artist: string,
+  expectedDurationSec?: number
+): Promise<LyricsResult | null> {
   try {
     const params = new URLSearchParams({
       track_name: track,
       artist_name: artist,
     });
+    if (typeof expectedDurationSec === 'number' && expectedDurationSec > 0) {
+      params.set('duration', Math.round(expectedDurationSec).toString());
+    }
 
     const res = await fetch(`https://lrclib.net/api/get?${params.toString()}`, {
       headers: {
@@ -120,18 +130,34 @@ async function tryLrclib(track: string, artist: string): Promise<LyricsResult | 
       signal: AbortSignal.timeout(3500),
     });
 
-    if (!res.ok) return null;
+    let data: any = res.ok ? await res.json() : null;
 
-    let data: any = await res.json();
+    // If /api/get missed or returned a version with mismatched duration (>6s), search by exact duration
+    if (
+      !data ||
+      (typeof expectedDurationSec === 'number' &&
+        expectedDurationSec > 0 &&
+        typeof data.duration === 'number' &&
+        Math.abs(data.duration - expectedDurationSec) > 6)
+    ) {
+      const durMatch = await findLrclibBestMatch(track, artist, expectedDurationSec, false, false);
+      if (durMatch) {
+        data = durMatch;
+      } else if (!data) {
+        return null;
+      }
+    }
+
     const rawText = data.syncedLyrics || data.plainLyrics || '';
 
     // If LRCLIB's top match is in Urdu or Indic script, check if a human-authored
     // Roman-script version exists in LRCLIB search with matching duration.
     if (rawText && (containsUrdu(rawText) || containsIndic(rawText))) {
-      const romanMatch = await findLrclibRomanMatch(
+      const romanMatch = await findLrclibBestMatch(
         track,
         artist,
-        data.duration,
+        expectedDurationSec && expectedDurationSec > 0 ? expectedDurationSec : data.duration,
+        true,
         Boolean(data.syncedLyrics)
       );
       if (romanMatch) {
@@ -175,16 +201,30 @@ async function tryLrclib(track: string, artist: string): Promise<LyricsResult | 
 }
 
 // 2. NetEase Cloud Music (High quality synced timestamped lyrics for global catalog)
-async function tryNetEase(track: string, artist: string): Promise<LyricsResult | null> {
+async function tryNetEase(
+  track: string,
+  artist: string,
+  expectedDurationSec?: number
+): Promise<LyricsResult | null> {
   try {
     const q = encodeURIComponent(`${track} ${artist}`.trim());
-    const sRes = await fetch(`https://music.163.com/api/search/get?s=${q}&type=1&limit=3`, {
+    const sRes = await fetch(`https://music.163.com/api/search/get?s=${q}&type=1&limit=5`, {
       headers: { 'User-Agent': BROWSER_UA },
       signal: AbortSignal.timeout(3500),
     });
     if (!sRes.ok) return null;
     const sData: any = await sRes.json();
-    const song = sData.result?.songs?.[0];
+    const songs: any[] = sData.result?.songs || [];
+    if (songs.length === 0) return null;
+    let song = songs[0];
+    if (typeof expectedDurationSec === 'number' && expectedDurationSec > 0) {
+      const durMatched = songs.find(
+        (s) => typeof s.duration === 'number' && Math.abs(s.duration / 1000 - expectedDurationSec) <= 7
+      );
+      if (durMatched) {
+        song = durMatched;
+      }
+    }
     if (!song?.id) return null;
 
     const lRes = await fetch(`https://music.163.com/api/song/lyric?id=${song.id}&lv=1&kv=1&tv=-1`, {
@@ -196,26 +236,9 @@ async function tryNetEase(track: string, artist: string): Promise<LyricsResult |
     const rawLrc = lData.lrc?.lyric;
     if (!rawLrc) return null;
 
-    const rawLines = rawLrc.split('\n');
-    const timeRegex = /^\[(\d{2}):(\d{2})\.(\d{2,3})\](.*)$/;
-    const lines: LyricLine[] = [];
-
-    for (const line of rawLines) {
-      const match = line.match(timeRegex);
-      if (match) {
-        const mins = parseInt(match[1], 10);
-        const secs = parseInt(match[2], 10);
-        const text = match[4].trim();
-        // Skip metadata header lines like 作词 / 制作人
-        if (text && !text.startsWith('作词') && !text.startsWith('作曲') && !text.startsWith('制作人')) {
-          lines.push({
-            timeSec: mins * 60 + secs,
-            timeFormatted: `${match[1]}:${match[2]}`,
-            text,
-          });
-        }
-      }
-    }
+    const lines = parseSyncedLrc(rawLrc).filter(
+      (l) => l.text && !l.text.startsWith('作词') && !l.text.startsWith('作曲') && !l.text.startsWith('制作人')
+    );
 
     if (lines.length === 0) return null;
 
@@ -381,19 +404,24 @@ async function tryLyricsOvh(track: string, artist: string): Promise<LyricsResult
 const LYRICS_CACHE_MAX = 100;
 const lyricsMemoryCache = new Map<string, LyricsResult | null>();
 
-function lyricsCacheKey(trackName: string, artistName: string): string {
-  return `${trackName.toLowerCase().trim()}::${artistName.toLowerCase().trim()}`;
+function lyricsCacheKey(trackName: string, artistName: string, expectedDurationSec?: number): string {
+  const durBucket = typeof expectedDurationSec === 'number' && expectedDurationSec > 0 ? Math.round(expectedDurationSec) : 0;
+  return `${trackName.toLowerCase().trim()}::${artistName.toLowerCase().trim()}::${durBucket}`;
 }
 
-async function fetchRawLyrics(trackName: string, artistName: string): Promise<LyricsResult | null> {
+async function fetchRawLyrics(
+  trackName: string,
+  artistName: string,
+  expectedDurationSec?: number
+): Promise<LyricsResult | null> {
   const cleanTrack = cleanTrackTitle(trackName);
   const cleanArtist = cleanArtistName(artistName);
   const hasCleanedVariant = cleanTrack !== trackName || cleanArtist !== artistName;
 
   // Strategy 1: Check LRCLIB (clean + raw in parallel when different) for synced time-coded lyrics
   const lrclibResults = await Promise.all([
-    tryLrclib(cleanTrack, cleanArtist),
-    hasCleanedVariant ? tryLrclib(trackName, artistName) : Promise.resolve(null),
+    tryLrclib(cleanTrack, cleanArtist, expectedDurationSec),
+    hasCleanedVariant ? tryLrclib(trackName, artistName, expectedDurationSec) : Promise.resolve(null),
   ]);
   const lrclibSynced = lrclibResults.find((r) => r && r.synced && r.lines.length > 0);
   if (lrclibSynced) return lrclibSynced;
@@ -401,8 +429,8 @@ async function fetchRawLyrics(trackName: string, artistName: string): Promise<Ly
 
   // Strategy 2 & 3: Query NetEase (synced) and Genius (rich catalog fallback) in parallel
   const [netEaseClean, netEaseRaw, geniusCleanArtist, geniusCleanTitle] = await Promise.all([
-    tryNetEase(cleanTrack, cleanArtist),
-    hasCleanedVariant ? tryNetEase(trackName, artistName) : Promise.resolve(null),
+    tryNetEase(cleanTrack, cleanArtist, expectedDurationSec),
+    hasCleanedVariant ? tryNetEase(trackName, artistName, expectedDurationSec) : Promise.resolve(null),
     tryGenius(cleanTrack, cleanArtist),
     tryGenius(cleanTrack, ''),
   ]);
@@ -432,13 +460,17 @@ async function fetchRawLyrics(trackName: string, artistName: string): Promise<Ly
   return null;
 }
 
-export async function fetchLyrics(trackName: string, artistName: string): Promise<LyricsResult | null> {
-  const key = lyricsCacheKey(trackName, artistName);
+export async function fetchLyrics(
+  trackName: string,
+  artistName: string,
+  expectedDurationSec?: number
+): Promise<LyricsResult | null> {
+  const key = lyricsCacheKey(trackName, artistName, expectedDurationSec);
   if (lyricsMemoryCache.has(key)) {
     return lyricsMemoryCache.get(key) ?? null;
   }
 
-  const raw = await fetchRawLyrics(trackName, artistName);
+  const raw = await fetchRawLyrics(trackName, artistName, expectedDurationSec);
   const result = raw ? transliterateLyrics(raw) : null;
 
   if (lyricsMemoryCache.size >= LYRICS_CACHE_MAX) {

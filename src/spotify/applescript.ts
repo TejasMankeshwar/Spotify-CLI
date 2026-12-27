@@ -139,7 +139,7 @@ tell application "Spotify"
     set tUrl to spotify url of current track
     set tId to id of current track
     set pState to player state as string
-    set pPos to player position as integer
+    set pPos to player position
     set pVol to sound volume as integer
     set pShuf to shuffling as boolean
     set pRep to repeating as boolean
@@ -161,7 +161,9 @@ end tell
     const state: PlayerState =
       stateStr === 'playing' ? 'playing' : stateStr === 'paused' ? 'paused' : 'stopped';
 
-    const positionSec = parseInt(parts[1], 10) || 0;
+    const posFloat = parseFloat((parts[1] || '0').replace(',', '.')) || 0;
+    const positionMs = Math.max(0, Math.round(posFloat * 1000));
+    const positionSec = Math.floor(positionMs / 1000);
     const volume = parseInt(parts[2], 10) || 0;
     const isShuffling = parts[3] === 'true';
     const isRepeating = parts[4] === 'true';
@@ -183,6 +185,7 @@ end tell
       durationMs,
       durationFormatted: formatTime(durationSec),
       positionSec,
+      positionMs,
       positionFormatted: formatTime(positionSec),
       progressPercent,
       volume,
@@ -255,6 +258,62 @@ end tell`;
   } catch {}
 }
 
+/**
+ * Generates an AppleScript block that restores Spotify Desktop's `sound volume`
+ * around Spotify's mod-20 integer rounding bug.
+ */
+function asRestoreVolumeBlock(varName = 'curVol', indent = '      '): string {
+  return [
+    `${indent}if (${varName} mod 20) is not 0 and ${varName} < 100 and ${varName} > 0 then`,
+    `${indent}  set sound volume to (${varName} + 1)`,
+    `${indent}else`,
+    `${indent}  set sound volume to ${varName}`,
+    `${indent}end if`,
+    `${indent}if sound volume < ${varName} and ${varName} < 100 then`,
+    `${indent}  set sound volume to (${varName} + 1)`,
+    `${indent}end if`,
+  ].join('\n');
+}
+
+export interface SpotifyAppPresence {
+  running: boolean;
+  windowCount: number;
+  launchedMinimized: boolean;
+  track: TrackInfo | null;
+  appIsPlaying: boolean;
+}
+
+/**
+ * Inspects Spotify Desktop App state (process, open windows, minimized flag, and active track)
+ * concurrently as a single source of truth for engine selection and handoff.
+ */
+export async function getSpotifyAppPresence(): Promise<SpotifyAppPresence> {
+  const running = await isSpotifyRunning();
+  if (!running) {
+    return {
+      running: false,
+      windowCount: 0,
+      launchedMinimized: false,
+      track: null,
+      appIsPlaying: false,
+    };
+  }
+
+  const [windowCount, launchedMinimized, track] = await Promise.all([
+    getSpotifyWindowCount(),
+    isSpotifyLaunchedMinimized(),
+    getTrackInfo({ skipSessionSave: true }),
+  ]);
+
+  return {
+    running: true,
+    windowCount,
+    launchedMinimized,
+    track,
+    appIsPlaying: track?.state === 'playing',
+  };
+}
+
 export async function pause(): Promise<void> {
   if (!(await isSpotifyRunning())) {
     return;
@@ -287,14 +346,7 @@ tell application "Spotify"
         delay 0.01
       end repeat
       pause
-      if (curVol mod 20) is not 0 and curVol < 100 and curVol > 0 then
-        set sound volume to (curVol + 1)
-      else
-        set sound volume to curVol
-      end if
-      if sound volume < curVol and curVol < 100 then
-        set sound volume to (curVol + 1)
-      end if
+${asRestoreVolumeBlock('curVol', '      ')}
     else
       pause
     end if
@@ -316,14 +368,7 @@ tell application "Spotify"
         delay 0.01
       end repeat
       pause
-      if (curVol mod 20) is not 0 and curVol < 100 and curVol > 0 then
-        set sound volume to (curVol + 1)
-      else
-        set sound volume to curVol
-      end if
-      if sound volume < curVol and curVol < 100 then
-        set sound volume to (curVol + 1)
-      end if
+${asRestoreVolumeBlock('curVol', '      ')}
     else
       set curVol to sound volume
       set sound volume to (round (curVol / 2))
@@ -332,14 +377,7 @@ tell application "Spotify"
         set sound volume to v
         delay 0.012
       end repeat
-      if (curVol mod 20) is not 0 and curVol < 100 and curVol > 0 then
-        set sound volume to (curVol + 1)
-      else
-        set sound volume to curVol
-      end if
-      if sound volume < curVol and curVol < 100 then
-        set sound volume to (curVol + 1)
-      end if
+${asRestoreVolumeBlock('curVol', '      ')}
     end if
   on error
     playpause
@@ -348,7 +386,7 @@ end tell`;
   await runAppleScript(script);
 }
 
-export async function next(): Promise<void> {
+async function runFadeTrackTransition(command: 'next track' | 'previous track'): Promise<void> {
   const script = `
 tell application "Spotify"
   try
@@ -358,54 +396,28 @@ tell application "Spotify"
         set sound volume to v
         delay 0.01
       end repeat
-      next track
+      ${command}
       repeat with v from (round (curVol / 3)) to curVol by 15
         set sound volume to v
         delay 0.012
       end repeat
-      if (curVol mod 20) is not 0 and curVol < 100 and curVol > 0 then
-        set sound volume to (curVol + 1)
-      else
-        set sound volume to curVol
-      end if
+${asRestoreVolumeBlock('curVol', '      ')}
     else
-      next track
+      ${command}
     end if
   on error
-    next track
+    ${command}
   end try
 end tell`;
   await runAppleScript(script);
 }
 
+export async function next(): Promise<void> {
+  await runFadeTrackTransition('next track');
+}
+
 export async function previous(): Promise<void> {
-  const script = `
-tell application "Spotify"
-  try
-    if player state is playing then
-      set curVol to sound volume
-      repeat with v from (curVol - 25) to 0 by -25
-        set sound volume to v
-        delay 0.01
-      end repeat
-      previous track
-      repeat with v from (round (curVol / 3)) to curVol by 15
-        set sound volume to v
-        delay 0.012
-      end repeat
-      if (curVol mod 20) is not 0 and curVol < 100 and curVol > 0 then
-        set sound volume to (curVol + 1)
-      else
-        set sound volume to curVol
-      end if
-    else
-      previous track
-    end if
-  on error
-    previous track
-  end try
-end tell`;
-  await runAppleScript(script);
+  await runFadeTrackTransition('previous track');
 }
 
 export type VolumeInstruction = { type: 'set'; value: number } | { type: 'adjust'; delta: number };

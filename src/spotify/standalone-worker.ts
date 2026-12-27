@@ -2,15 +2,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { spawn, execFile, type ChildProcess } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn, type ChildProcess } from 'node:child_process';
 import {
   getFfplayPath,
+  getFfmpegPath,
   getStandaloneDir,
   formatStandaloneTime,
   resolveAudioStream,
   invalidateStreamCache,
   buildFfplayArgs,
+  buildFfmpegDecoderArgs,
+  buildFfplayPipeArgs,
+  parseFfplayClockSec,
   isNaturalTrackEnd,
   stepQueueIndex,
   getStandaloneWorkerVersion,
@@ -20,9 +23,7 @@ import {
   type StandaloneTrackMeta,
 } from './standalone.ts';
 import {
-  getSpotifyWindowCount,
-  isSpotifyLaunchedMinimized,
-  getTrackInfo as getAppTrackInfo,
+  getSpotifyAppPresence,
   handoffToSpotifyApp,
 } from './applescript.ts';
 import { resolveSpotifyUri } from './search.ts';
@@ -30,12 +31,11 @@ import { MacMediaBridge, ensureMediaBridgeBinary, type MediaBridgeCommand } from
 import { saveLastSession, loadConfig, saveConfig, getHeadlessMode, type RepeatMode } from '../config.ts';
 import type { PlayerState, TrackInfo } from './types.ts';
 
-const execFileAsync = promisify(execFile);
-
 const token = crypto.randomBytes(16).toString('hex');
 const daemonInfoFile = path.join(getStandaloneDir(), 'daemon.json');
 
 let ffplayChild: ChildProcess | null = null;
+let ffmpegChild: ChildProcess | null = null;
 let intentionalKill = false;
 let playerState: PlayerState = 'stopped';
 let currentTrack: StandaloneTrackMeta | null = null;
@@ -46,7 +46,10 @@ let forwardStack: number[] = [];
 let plannedShuffleNextIndex: number | null = null;
 const prewarmingTracks = new WeakSet<StandaloneTrackMeta>();
 let basePosMs = 0;
+let seekOriginMs = 0;
 let startedAtMs = 0;
+let lastAudioClockSec: number | null = null;
+let lastAudioClockAtMs = 0;
 let recoveryAttempts = 0;
 let playbackGeneration = 0;
 const cfgInit = loadConfig();
@@ -104,9 +107,16 @@ const mediaBridge = new MacMediaBridge((action) => {
 
 function getCurrentPositionMs(): number {
   if (!currentTrack) return 0;
-  let pos = basePosMs;
-  if (playerState === 'playing' && startedAtMs > 0) {
-    pos += Math.max(0, Date.now() - startedAtMs);
+  let pos: number;
+  if (lastAudioClockSec !== null) {
+    const liveDeltaMs =
+      playerState === 'playing' && lastAudioClockAtMs > 0
+        ? Math.min(350, Math.max(0, Date.now() - lastAudioClockAtMs))
+        : 0;
+    pos = seekOriginMs + Math.round(lastAudioClockSec * 1000) + liveDeltaMs;
+  } else {
+    // Hold at basePosMs until ffplay actually begins outputting CoreAudio samples
+    pos = basePosMs;
   }
   if (currentTrack.durationMs > 0 && pos > currentTrack.durationMs) {
     pos = currentTrack.durationMs;
@@ -130,6 +140,7 @@ function buildTrackInfo(): TrackInfo | null {
     durationMs,
     durationFormatted: formatStandaloneTime(durationSec),
     positionSec,
+    positionMs: posMs,
     positionFormatted: formatStandaloneTime(positionSec),
     progressPercent,
     volume,
@@ -158,16 +169,28 @@ function persistSession(): void {
 }
 
 function killFfplay(): void {
-  if (!ffplayChild) return;
+  if (!ffplayChild && !ffmpegChild) return;
   intentionalKill = true;
-  const child = ffplayChild;
+  const play = ffplayChild;
+  const dec = ffmpegChild;
   ffplayChild = null;
-  try {
-    child.kill('SIGCONT');
-  } catch {}
-  try {
-    child.kill('SIGKILL');
-  } catch {}
+  ffmpegChild = null;
+  if (dec) {
+    try {
+      dec.kill('SIGCONT');
+    } catch {}
+    try {
+      dec.kill('SIGKILL');
+    } catch {}
+  }
+  if (play) {
+    try {
+      play.kill('SIGCONT');
+    } catch {}
+    try {
+      play.kill('SIGKILL');
+    } catch {}
+  }
 }
 
 function prewarmTrackStream(item: StandaloneTrackMeta | undefined): void {
@@ -177,8 +200,11 @@ function prewarmTrackStream(item: StandaloneTrackMeta | undefined): void {
     .then((res) => {
       if (!('error' in res)) {
         item.streamUrl = res.streamUrl;
-        if (!item.durationMs && res.durationMs) {
-          item.durationMs = res.durationMs;
+        if (res.durationMs) {
+          item.streamDurationMs = res.durationMs;
+          if (!item.durationMs) {
+            item.durationMs = res.durationMs;
+          }
         }
       }
     })
@@ -232,25 +258,72 @@ async function startFfplayAt(
   killOrphanedStandalonePlayers(process.pid, bridgePid ? [bridgePid] : undefined);
   basePosMs = Math.max(0, positionMs);
   const posSec = Math.floor(basePosMs / 1000);
-  const args = buildFfplayArgs(currentTrack.streamUrl, posSec, volume);
+  seekOriginMs = posSec * 1000;
+  lastAudioClockSec = null;
+  lastAudioClockAtMs = 0;
 
   let hadStreamError = false;
   let hadHttp403 = false;
   intentionalKill = false;
   const spawnedAtMs = Date.now();
-  const child = spawn(ffplay, args, {
-    stdio: ['ignore', 'ignore', 'pipe'],
-  });
-  child.stderr?.on('data', (chunk) => {
+  const handleStreamStderr = (tag: string, chunk: Buffer) => {
     const msg = chunk.toString().trim();
     if (!msg) return;
-    console.error('[ffplay]', msg);
+    console.error(tag, msg);
     if (/403|forbidden|partial file|connection reset|invalid data|error in the pull|ends prematurely|i\/o error|io error|timed out/i.test(msg)) {
       hadStreamError = true;
     }
     if (/403|forbidden/i.test(msg)) {
       hadHttp403 = true;
     }
+  };
+
+  const ffmpeg = getFfmpegPath();
+  let dec: ChildProcess | null = null;
+  let child: ChildProcess;
+
+  if (ffmpeg) {
+    // Decode + loudnorm in ffmpeg piped to WAV so ffplay plays 100% to true EOF (never drops loudnorm's 3s tail buffer)
+    dec = spawn(ffmpeg, buildFfmpegDecoderArgs(currentTrack.streamUrl, posSec, volume), {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    dec.stderr?.on('data', (chunk) => handleStreamStderr('[ffmpeg]', chunk));
+    dec.on('error', () => {
+      hadStreamError = true;
+    });
+    dec.on('exit', (decCode) => {
+      if (ffmpegChild === dec) ffmpegChild = null;
+      if (!intentionalKill && decCode !== 0 && decCode !== null) {
+        hadStreamError = true;
+      }
+    });
+    ffmpegChild = dec;
+    child = spawn(ffplay, buildFfplayPipeArgs(), {
+      stdio: [dec.stdout ?? 'ignore', 'ignore', 'pipe'],
+    });
+    dec.stdout?.on('error', () => {});
+  } else {
+    const args = buildFfplayArgs(currentTrack.streamUrl, posSec, volume);
+    child = spawn(ffplay, args, {
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+  }
+
+  child.stderr?.on('data', (chunk) => {
+    const raw = chunk.toString();
+    const clockSec = parseFfplayClockSec(raw);
+    if (clockSec !== null && !intentionalKill && ffplayChild === child) {
+      const wasUnset = lastAudioClockSec === null;
+      lastAudioClockSec = clockSec;
+      lastAudioClockAtMs = Date.now();
+      if (wasUnset) {
+        syncMediaBridge();
+      }
+      return;
+    }
+    // Ignore benign stats-only carriage-return frames
+    if (/^\s*(?:nan|\-?\d+\.\d+)\s+(?:M-A|A-V|:)/.test(raw)) return;
+    handleStreamStderr('[ffplay]', chunk);
   });
   ffplayChild = child;
   playerState = 'playing';
@@ -269,6 +342,12 @@ async function startFfplayAt(
   child.on('exit', async (code) => {
     if (ffplayChild !== child) return;
     ffplayChild = null;
+    if (dec && ffmpegChild === dec) {
+      ffmpegChild = null;
+      try {
+        dec.kill('SIGKILL');
+      } catch {}
+    }
     if (intentionalKill) {
       intentionalKill = false;
       return;
@@ -276,12 +355,13 @@ async function startFfplayAt(
 
     const exitedAtMs = getCurrentPositionMs();
     const durMs = currentTrack?.durationMs || 0;
+    const streamDurMs = currentTrack?.streamDurationMs;
     const survivedMs = Date.now() - spawnedAtMs;
     if (survivedMs > 15_000 && !hadStreamError) {
       recoveryAttempts = 0;
     }
 
-    if (isNaturalTrackEnd(code, exitedAtMs, durMs, hadStreamError)) {
+    if (isNaturalTrackEnd(code, exitedAtMs, durMs, hadStreamError, streamDurMs)) {
       recoveryAttempts = 0;
       if (repeatMode === 'track' && currentTrack) {
         await startFfplayAt(0);
@@ -354,10 +434,16 @@ function pauseCurrentTrack(): void {
   if (playerState === 'playing') {
     basePosMs = getCurrentPositionMs();
     startedAtMs = 0;
+    lastAudioClockAtMs = 0;
     playerState = 'paused';
     if (ffplayChild) {
       try {
         ffplayChild.kill('SIGSTOP');
+      } catch {}
+    }
+    if (ffmpegChild) {
+      try {
+        ffmpegChild.kill('SIGSTOP');
       } catch {}
     }
     persistSession();
@@ -380,9 +466,15 @@ async function resumeCurrentTrack(requestedVolume?: unknown): Promise<boolean> {
 
   if (ffplayChild && playerState === 'paused' && !volumeChanged) {
     try {
+      if (ffmpegChild) {
+        ffmpegChild.kill('SIGCONT');
+      }
       ffplayChild.kill('SIGCONT');
       playerState = 'playing';
       startedAtMs = Date.now();
+      if (lastAudioClockSec !== null) {
+        lastAudioClockAtMs = Date.now();
+      }
       persistSession();
       syncMediaBridge();
       return true;
@@ -415,7 +507,10 @@ async function seekToPositionSec(targetSec: number): Promise<void> {
   } else {
     killFfplay();
     basePosMs = clampedMs;
+    seekOriginMs = clampedMs;
     startedAtMs = 0;
+    lastAudioClockSec = null;
+    lastAudioClockAtMs = 0;
     persistSession();
     syncMediaBridge();
   }
@@ -452,8 +547,11 @@ async function advanceQueue(delta: number): Promise<boolean> {
     });
     if (gen !== playbackGeneration || 'error' in resolved) return false;
     nextMeta.streamUrl = resolved.streamUrl;
-    if (!nextMeta.durationMs && resolved.durationMs) {
-      nextMeta.durationMs = resolved.durationMs;
+    if (resolved.durationMs) {
+      nextMeta.streamDurationMs = resolved.durationMs;
+      if (!nextMeta.durationMs) {
+        nextMeta.durationMs = resolved.durationMs;
+      }
     }
   }
 
@@ -655,19 +753,15 @@ let watcherTick = 0;
 
 async function checkSpotifyAndHandoff(): Promise<void> {
   if (watcherStopped || isHandingOff) return;
-  try {
-    await execFileAsync('pgrep', ['-x', 'Spotify'], { timeout: 1000 });
-  } catch {
-    return; // Spotify.app is closed
-  }
 
   try {
-    const winCount = await getSpotifyWindowCount();
-    const launchedMinimized = await isSpotifyLaunchedMinimized();
-    const appTrack = await getAppTrackInfo({ skipSessionSave: true });
-    const appIsPlaying = appTrack?.state === 'playing';
+    const presence = await getSpotifyAppPresence();
+    if (!presence.running) {
+      return; // Spotify.app is closed
+    }
+
     const shouldHandoff =
-      getHeadlessMode() === 'total' || !launchedMinimized || winCount > 0 || appIsPlaying;
+      getHeadlessMode() === 'total' || !presence.launchedMinimized || presence.windowCount > 0 || presence.appIsPlaying;
 
     if (!shouldHandoff) {
       return;
