@@ -28,6 +28,7 @@ export interface UserConfig {
   settingsDirtyForApp?: boolean;
   spotifyClientId?: string;
   spotifyClientSecret?: string;
+  pinnedPlaylists?: string[];
 }
 
 export interface PlaybackSession {

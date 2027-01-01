@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseVolumeInput, parseSeekInput } from '../src/spotify/applescript.ts';
-import { searchTracks, resolveSpotifyUri, resolvePreviewUrl } from '../src/spotify/search.ts';
+import {
+  searchTracks,
+  resolveSpotifyUri,
+  resolvePreviewUrl,
+  matchUserPlaylist,
+  applyPinnedPlaylists,
+  type UserPlaylistItem,
+} from '../src/spotify/search.ts';
 import { loadTrackCache, loadLastSession, saveLastSession } from '../src/config.ts';
 import { getDaemonStatus, isLibrespotInstalled, startLibrespotDaemon } from '../src/spotify/daemon.ts';
 import {
@@ -10,6 +17,7 @@ import {
   play,
   playUriDetailed,
   shutdownCliSession,
+  openSpotifyApp,
 } from '../src/spotify/player.ts';
 import { formatMs, webPlayDetailed } from '../src/spotify/web-player.ts';
 
@@ -170,4 +178,39 @@ test('shutdownCliSession cleans up cleanly without throwing', async () => {
   if (origSession) {
     saveLastSession(origSession);
   }
+});
+
+test('matchUserPlaylist matches exact, Liked Songs aliases, prefix, and substring filters cleanly', () => {
+  const samplePlaylists: UserPlaylistItem[] = [
+    { id: 'liked-songs', name: 'Liked Songs', owner: 'Tejas', trackCount: 77, uri: 'spotify:user:tejas:collection', isLikedSongs: true },
+    { id: '1', name: 'Kuch Aur!', owner: 'Tejas', trackCount: 12, uri: 'spotify:playlist:1' },
+    { id: '2', name: 'Late Night Coding', owner: 'Tejas', trackCount: 30, uri: 'spotify:playlist:2' },
+  ];
+
+  assert.equal(matchUserPlaylist(samplePlaylists, 'kuch aur!')?.id, '1');
+  assert.equal(matchUserPlaylist(samplePlaylists, 'liked')?.id, 'liked-songs');
+  assert.equal(matchUserPlaylist(samplePlaylists, 'late night')?.id, '2');
+  assert.equal(matchUserPlaylist(samplePlaylists, 'coding')?.id, '2');
+  assert.equal(matchUserPlaylist(samplePlaylists, 'nonexistent'), null);
+  assert.equal(typeof openSpotifyApp, 'function');
+});
+
+test('applyPinnedPlaylists pins matching playlists case-insensitively to the top in configured order', () => {
+  const sample: UserPlaylistItem[] = [
+    { id: 'liked', name: 'Liked Songs', owner: 'Tejas', trackCount: 77, uri: 'spotify:user:t:collection', isLikedSongs: true },
+    { id: 'k', name: 'Kishore da', owner: 'Tejas', trackCount: 67, uri: 'spotify:playlist:k' },
+    { id: 'other', name: 'Return', owner: 'Krushna', trackCount: 12, uri: 'spotify:playlist:other' },
+    { id: 'l', name: 'Los ingles', owner: 'Tejas', trackCount: 93, uri: 'spotify:playlist:l' },
+    { id: 'r', name: 'A reserved one', owner: 'Tejas', trackCount: 290, uri: 'spotify:playlist:r' },
+  ];
+
+  const ordered = applyPinnedPlaylists(sample, ['A reserved one', 'Los Ingles', 'Kishore Da']);
+  assert.deepEqual(
+    ordered.map((p) => p.name),
+    ['A reserved one', 'Los ingles', 'Kishore da', 'Liked Songs', 'Return']
+  );
+  assert.equal(ordered[0].isPinned, true);
+  assert.equal(ordered[1].isPinned, true);
+  assert.equal(ordered[2].isPinned, true);
+  assert.equal(ordered[3].isPinned, undefined);
 });

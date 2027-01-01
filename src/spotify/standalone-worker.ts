@@ -48,6 +48,7 @@ const prewarmingTracks = new WeakSet<StandaloneTrackMeta>();
 let basePosMs = 0;
 let seekOriginMs = 0;
 let startedAtMs = 0;
+let pausedAtMs = 0;
 let lastAudioClockSec: number | null = null;
 let lastAudioClockAtMs = 0;
 let recoveryAttempts = 0;
@@ -257,8 +258,9 @@ async function startFfplayAt(
   const bridgePid = mediaBridge.getPid();
   killOrphanedStandalonePlayers(process.pid, bridgePid ? [bridgePid] : undefined);
   basePosMs = Math.max(0, positionMs);
-  const posSec = Math.floor(basePosMs / 1000);
-  seekOriginMs = posSec * 1000;
+  const posSec = basePosMs > 0 ? Number((basePosMs / 1000).toFixed(2)) : 0;
+  seekOriginMs = Math.round(posSec * 1000);
+  pausedAtMs = 0;
   lastAudioClockSec = null;
   lastAudioClockAtMs = 0;
 
@@ -433,19 +435,15 @@ function pauseCurrentTrack(): void {
   ++playbackGeneration;
   if (playerState === 'playing') {
     basePosMs = getCurrentPositionMs();
+    seekOriginMs = basePosMs;
     startedAtMs = 0;
+    pausedAtMs = Date.now();
+    lastAudioClockSec = null;
     lastAudioClockAtMs = 0;
     playerState = 'paused';
-    if (ffplayChild) {
-      try {
-        ffplayChild.kill('SIGSTOP');
-      } catch {}
-    }
-    if (ffmpegChild) {
-      try {
-        ffmpegChild.kill('SIGSTOP');
-      } catch {}
-    }
+    // Cleanly tear down ffmpeg/ffplay instead of SIGSTOP so long pauses never cause
+    // stale CoreAudio silence or av_gettime_relative() clock jumps that rush lyrics.
+    killFfplay();
     persistSession();
     syncMediaBridge();
   }
@@ -461,25 +459,34 @@ async function resumeCurrentTrack(requestedVolume?: unknown): Promise<boolean> {
             ? Math.max(0, Math.min(100, Math.round(latestCfg.volume)))
             : volume;
         })();
-  const volumeChanged = nextVol !== volume;
   volume = nextVol;
+  if (!currentTrack) return false;
 
-  if (ffplayChild && playerState === 'paused' && !volumeChanged) {
-    try {
-      if (ffmpegChild) {
-        ffmpegChild.kill('SIGCONT');
+  const pausedDurationMs = pausedAtMs > 0 ? Date.now() - pausedAtMs : 0;
+  pausedAtMs = 0;
+  const shouldRefreshStream = !currentTrack.streamUrl || pausedDurationMs >= 10 * 60_000;
+
+  if (shouldRefreshStream) {
+    if (pausedDurationMs >= 10 * 60_000) {
+      invalidateStreamCache(currentTrack.name, currentTrack.artist);
+    }
+    const trackSnapshot = currentTrack;
+    const refreshed = await resolveAudioStream(trackSnapshot.name, trackSnapshot.artist, {
+      forceRefresh: pausedDurationMs >= 10 * 60_000,
+      durationMs: trackSnapshot.durationMs,
+    }).catch(() => null);
+    if (currentTrack !== trackSnapshot) return false;
+    if (refreshed && !('error' in refreshed)) {
+      trackSnapshot.streamUrl = refreshed.streamUrl;
+      if (refreshed.durationMs) {
+        trackSnapshot.streamDurationMs = refreshed.durationMs;
+        if (!trackSnapshot.durationMs) {
+          trackSnapshot.durationMs = refreshed.durationMs;
+        }
       }
-      ffplayChild.kill('SIGCONT');
-      playerState = 'playing';
-      startedAtMs = Date.now();
-      if (lastAudioClockSec !== null) {
-        lastAudioClockAtMs = Date.now();
-      }
-      persistSession();
-      syncMediaBridge();
-      return true;
-    } catch {}
+    }
   }
+
   return startFfplayAt(basePosMs);
 }
 

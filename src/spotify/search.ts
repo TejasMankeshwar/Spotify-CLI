@@ -449,18 +449,30 @@ export async function resolveSpotifyContextTracks(
           : [`https://api.spotify.com/v1/albums/${ctx.id}`];
 
       for (const apiUrl of apiUrls) {
-        const res = await fetch(apiUrl, {
-          headers: { Authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(4000),
-        });
-        if (!res.ok) continue;
-        const data: any = await res.json();
-        const rawItems: any[] =
-          ctx.kind === 'album'
-            ? data.tracks?.items || []
-            : (data.items || []).map((it: any) => it?.track || it?.item).filter(Boolean);
-        const albumName = ctx.kind === 'album' ? data.name || 'Album' : '';
-        const tracks = mapSpotifyApiTrackItems(rawItems, albumName);
+        const collected: any[] = [];
+        let nextUrl: string | null = apiUrl;
+        let albumName = '';
+        let pages = 0;
+
+        while (nextUrl && pages < 3) {
+          const res = await fetch(nextUrl, {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(4000),
+          });
+          if (!res.ok) break;
+          const data: any = await res.json();
+          if (ctx.kind === 'album') {
+            albumName = data.name || 'Album';
+            collected.push(...(data.tracks?.items || []));
+            nextUrl = data.tracks?.next || null;
+          } else {
+            collected.push(...(data.items || []).map((it: any) => it?.track || it?.item).filter(Boolean));
+            nextUrl = data.next || null;
+          }
+          pages++;
+        }
+
+        const tracks = mapSpotifyApiTrackItems(collected, albumName);
         if (tracks.length > 0) {
           return { kind: ctx.kind, uri: ctx.uri, tracks };
         }
@@ -584,6 +596,160 @@ export async function searchTracks(
   }
 
   return results;
+}
+
+export interface UserPlaylistItem {
+  id: string;
+  name: string;
+  owner: string;
+  trackCount: number;
+  uri: string;
+  isLikedSongs?: boolean;
+  isPinned?: boolean;
+}
+
+/**
+ * Reorders playlists so entries matching `pinnedOrder` (case-insensitive name or URI/ID)
+ * appear first in the exact configured order, followed by the remaining playlists.
+ */
+export function applyPinnedPlaylists(
+  playlists: UserPlaylistItem[],
+  pinnedOrder: string[] = []
+): UserPlaylistItem[] {
+  if (!Array.isArray(pinnedOrder) || pinnedOrder.length === 0 || playlists.length === 0) {
+    return playlists;
+  }
+
+  const remaining = [...playlists];
+  const pinned: UserPlaylistItem[] = [];
+
+  for (const rawPin of pinnedOrder) {
+    const q = (rawPin || '').toLowerCase().trim();
+    if (!q) continue;
+
+    let idx = remaining.findIndex(
+      (p) => p.uri.toLowerCase() === q || p.id.toLowerCase() === q
+    );
+    if (idx === -1) {
+      idx = remaining.findIndex((p) => p.name.toLowerCase().trim() === q);
+    }
+    if (idx === -1) {
+      idx = remaining.findIndex((p) => p.name.toLowerCase().trim().startsWith(q));
+    }
+    if (idx === -1) {
+      idx = remaining.findIndex((p) => p.name.toLowerCase().trim().includes(q));
+    }
+
+    if (idx !== -1) {
+      const [match] = remaining.splice(idx, 1);
+      pinned.push({ ...match, isPinned: true });
+    }
+  }
+
+  return [...pinned, ...remaining];
+}
+
+/**
+ * Fetches the authenticated user's Liked Songs collection plus saved/created Spotify playlists.
+ * Returns null if not authenticated with a valid Spotify user token.
+ */
+export async function getUserPlaylists(): Promise<UserPlaylistItem[] | null> {
+  const token = await getValidUserToken();
+  if (!token) return null;
+
+  const headers = { Authorization: `Bearer ${token}` };
+  const playlists: UserPlaylistItem[] = [];
+
+  try {
+    const [meRes, likedRes, firstPlRes] = await Promise.all([
+      fetch('https://api.spotify.com/v1/me', { headers, signal: AbortSignal.timeout(4000) }).catch(() => null),
+      fetch('https://api.spotify.com/v1/me/tracks?limit=1', { headers, signal: AbortSignal.timeout(4000) }).catch(() => null),
+      fetch('https://api.spotify.com/v1/me/playlists?limit=50', { headers, signal: AbortSignal.timeout(5000) }).catch(() => null),
+    ]);
+
+    let userId = 'me';
+    let userName = 'You';
+    if (meRes && meRes.ok) {
+      const me: any = await meRes.json().catch(() => null);
+      if (me?.id) userId = me.id;
+      if (me?.display_name) userName = me.display_name;
+    }
+
+    if (likedRes && likedRes.ok) {
+      const liked: any = await likedRes.json().catch(() => null);
+      const totalLiked = typeof liked?.total === 'number' ? liked.total : 0;
+      if (totalLiked > 0) {
+        playlists.push({
+          id: 'liked-songs',
+          name: 'Liked Songs',
+          owner: userName,
+          trackCount: totalLiked,
+          uri: `spotify:user:${userId}:collection`,
+          isLikedSongs: true,
+        });
+      }
+    }
+
+    let nextUrl: string | null = null;
+    if (firstPlRes) {
+      if (firstPlRes.status === 401) return null;
+      if (firstPlRes.ok) {
+        const firstData: any = await firstPlRes.json().catch(() => null);
+        const pushItems = (items: any[]) => {
+          for (const p of items || []) {
+            if (!p || !p.id || !p.name) continue;
+            const total =
+              typeof p.tracks?.total === 'number'
+                ? p.tracks.total
+                : typeof p.items?.total === 'number'
+                ? p.items.total
+                : 0;
+            playlists.push({
+              id: p.id,
+              name: p.name,
+              owner: p.owner?.display_name || p.owner?.id || 'Spotify',
+              trackCount: total,
+              uri: p.uri || `spotify:playlist:${p.id}`,
+            });
+          }
+        };
+        pushItems(firstData?.items || []);
+        nextUrl = firstData?.next || null;
+
+        let pages = 1;
+        while (nextUrl && pages < 4) {
+          const pageRes = await fetch(nextUrl, { headers, signal: AbortSignal.timeout(4000) }).catch(() => null);
+          if (!pageRes || !pageRes.ok) break;
+          const pageData: any = await pageRes.json().catch(() => null);
+          pushItems(pageData?.items || []);
+          nextUrl = pageData?.next || null;
+          pages++;
+        }
+      }
+    }
+
+    return applyPinnedPlaylists(playlists, loadConfig().pinnedPlaylists || []);
+  } catch {
+    return null;
+  }
+}
+
+export function matchUserPlaylist(playlists: UserPlaylistItem[], query: string): UserPlaylistItem | null {
+  const q = query.toLowerCase().trim();
+  if (!q || playlists.length === 0) return null;
+
+  const exact = playlists.find((p) => p.name.toLowerCase().trim() === q);
+  if (exact) return exact;
+
+  if (q === 'liked' || q === 'liked songs' || q === 'favorites' || q === 'fav') {
+    const liked = playlists.find((p) => p.isLikedSongs);
+    if (liked) return liked;
+  }
+
+  const startsWith = playlists.find((p) => p.name.toLowerCase().startsWith(q));
+  if (startsWith) return startsWith;
+
+  return playlists.find((p) => p.name.toLowerCase().includes(q)) || null;
 }
 
 /**

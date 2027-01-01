@@ -124,6 +124,8 @@ export function renderHelpCard(): string {
     { label: '/shuffle', value: 'Toggle shuffle mode (on/off)' },
     { label: '/repeat', value: 'Toggle repeat mode (on/off)' },
     { label: '/lyrics [-d]', value: 'Full lyrics by default, or dynamic live (-d)' },
+    { label: '/playlists [name]', value: 'Browse or switch saved/created playlists & Liked Songs' },
+    { label: '/open', value: 'Open Spotify Desktop App and hand off active playback' },
     { label: '/daemon [start|stop]', value: 'Manage standalone headless audio daemon' },
     { label: '/engine [total|pseudo]', value: 'Show or switch total vs pseudo headless mode' },
     { label: '/theme [name]', value: 'Switch theme (spotify, celestial, amber, cyber)' },

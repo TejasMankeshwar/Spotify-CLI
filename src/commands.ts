@@ -27,9 +27,10 @@ import {
   stopStandaloneDaemon,
   getHeadlessMode,
   setHeadlessMode,
+  openSpotifyApp,
 } from './spotify/player.ts';
 import { fetchLyrics, parseLyricsMode } from './spotify/lyrics.ts';
-import { getSpotifyApiToken } from './spotify/search.ts';
+import { getSpotifyApiToken, getUserPlaylists, matchUserPlaylist } from './spotify/search.ts';
 import { renderTrackCard, renderCompactTicker } from './ui/card.ts';
 import { createSpinner } from './ui/spinner.ts';
 import { runLiveHUD } from './ui/live-ticker.ts';
@@ -222,6 +223,120 @@ export async function executeSharedCommand(
       hooks.beforeRawMode?.();
       await runLiveHUD();
       hooks.afterRawMode?.();
+      return { handled: true, exitCode: 0 };
+    }
+
+    case 'open':
+    case 'app': {
+      const spinner = createSpinner('Opening Spotify Desktop App...').start();
+      const res = await openSpotifyApp();
+      if (res.handedOff && res.track) {
+        spinner.succeed(
+          `Opened Spotify Desktop App (synced: ${theme.primary(res.track.name)} by ${theme.secondary(res.track.artist)}).`
+        );
+      } else {
+        spinner.succeed('Opened Spotify Desktop App.');
+      }
+      if (res.track) {
+        process.stdout.write(`  ${renderCompactTicker(res.track)}\n\n`);
+      }
+      return { handled: true, exitCode: 0 };
+    }
+
+    case 'playlists':
+    case 'playlist':
+    case 'pl': {
+      const spinner = createSpinner('Fetching your playlists...').start();
+      let playlists = await getUserPlaylists();
+
+      if (playlists === null) {
+        spinner.fail('Spotify account authentication is required to access your playlists.');
+        if (hooks.interactive && hooks.ask) {
+          const ans = await hooks.ask(`  ${theme.primary('✦')} Authenticate Spotify in browser now? (Y/n): `);
+          if (!ans || ans.trim().toLowerCase() === 'y' || ans.trim().toLowerCase() === 'yes') {
+            const authSpinner = createSpinner('Starting Spotify authentication...').start();
+            const authRes = await startLibrespotInteractiveAuth();
+            if (authRes.success) {
+              authSpinner.succeed(authRes.message);
+              const retrySpinner = createSpinner('Fetching your playlists...').start();
+              playlists = await getUserPlaylists();
+              retrySpinner.stop();
+            } else {
+              authSpinner.fail(authRes.message);
+              return { handled: true, exitCode: 1 };
+            }
+          }
+        } else {
+          process.stdout.write(`  ${theme.muted('Run')} ${theme.primary('spotify auth')} ${theme.muted('to link your Spotify account.')}\n\n`);
+          return { handled: true, exitCode: 1 };
+        }
+      } else {
+        spinner.stop();
+      }
+
+      if (!playlists || playlists.length === 0) {
+        process.stdout.write(`  ${theme.muted('No saved or created playlists found.')}\n\n`);
+        return { handled: true, exitCode: 0 };
+      }
+
+      const filter = args.trim();
+      if (filter) {
+        const matched = matchUserPlaylist(playlists, filter);
+        if (!matched) {
+          process.stdout.write(
+            `  ${theme.paused('✖')} No playlist matching "${filter}". Type ${theme.primary('/playlists')} to browse.\n\n`
+          );
+          return { handled: true, exitCode: 1 };
+        }
+        process.stdout.write(
+          `  ${theme.playing('▶')} Switching to playlist: ${bold(theme.primary(matched.name))} ${theme.muted(`(${matched.trackCount} tracks · ${matched.owner})`)}\n`
+        );
+        const ok = await playTargetAndRender(matched.uri, hooks);
+        return { handled: true, exitCode: ok ? 0 : 1 };
+      }
+
+      if (hooks.interactive) {
+        let chosen: (typeof playlists)[number] | null = null;
+        hooks.beforeRawMode?.();
+        try {
+          chosen = await promptSelect(
+            `Select Playlist (${playlists.length} saved/created):`,
+            playlists.map((p) => ({
+              title: p.isPinned
+                ? `★ ${p.isLikedSongs ? '♥ ' : ''}${p.name}`
+                : p.isLikedSongs
+                ? `♥ ${p.name}`
+                : p.name,
+              subtitle: `${p.trackCount} tracks · ${p.owner}${p.isPinned ? ' · Pinned' : ''}`,
+              value: p,
+            }))
+          );
+        } finally {
+          hooks.afterRawMode?.();
+        }
+
+        if (!chosen) {
+          return { handled: true, exitCode: 0 };
+        }
+        process.stdout.write(
+          `  ${theme.playing('▶')} Switching to playlist: ${bold(theme.primary(chosen.name))} ${theme.muted(`(${chosen.trackCount} tracks · ${chosen.owner})`)}\n`
+        );
+        const ok = await playTargetAndRender(chosen.uri, hooks);
+        return { handled: true, exitCode: ok ? 0 : 1 };
+      }
+
+      process.stdout.write(`\n  ${theme.primary(theme.symbol)} ${bold(theme.heading(`Your Playlists (${playlists.length})`))}\n\n`);
+      playlists.forEach((p, idx) => {
+        const label = p.isPinned
+          ? `★ ${p.isLikedSongs ? '♥ ' : ''}${p.name}`
+          : p.isLikedSongs
+          ? `♥ ${p.name}`
+          : p.name;
+        process.stdout.write(
+          `  ${theme.muted(`${(idx + 1).toString().padStart(2, ' ')}.`)} ${theme.text(label)} ${theme.muted(`(${p.trackCount} tracks · ${p.owner})`)}\n`
+        );
+      });
+      process.stdout.write(`\n  ${theme.muted('Switch via:')} ${theme.primary('spotify playlists <name>')}\n\n`);
       return { handled: true, exitCode: 0 };
     }
 

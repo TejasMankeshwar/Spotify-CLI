@@ -8,6 +8,21 @@ export interface SelectorItem<T = any> {
   value: T;
 }
 
+export function computeSelectorWindow(
+  selectedIndex: number,
+  totalItems: number,
+  maxVisible: number
+): { start: number; end: number } {
+  if (totalItems <= 0) return { start: 0, end: 0 };
+  const visible = Math.max(1, Math.min(totalItems, maxVisible));
+  const half = Math.floor(visible / 2);
+  let start = Math.max(0, selectedIndex - half);
+  if (start + visible > totalItems) {
+    start = Math.max(0, totalItems - visible);
+  }
+  return { start, end: start + visible };
+}
+
 export async function promptSelect<T>(
   message: string,
   items: SelectorItem<T>[]
@@ -16,6 +31,7 @@ export async function promptSelect<T>(
 
   const theme = getTheme();
   let selectedIndex = 0;
+  let renderedLines = 0;
   const stdin = process.stdin;
   const stdout = process.stdout;
 
@@ -24,37 +40,46 @@ export async function promptSelect<T>(
   if (stdin.isTTY) {
     stdin.setRawMode(true);
   }
+  stdin.resume();
   cursor.hide();
 
-  const render = () => {
-    cursor.clearLine();
-    stdout.write(`${theme.primary(theme.symbol)} ${bold(theme.heading(message))}\n`);
-
-    for (let i = 0; i < items.length; i++) {
-      cursor.clearLine();
-      const item = items[i];
-      const isSelected = i === selectedIndex;
-      const pointer = isSelected ? theme.primary('❯ ') : '  ';
-      const title = isSelected
-        ? bold(theme.text(item.title))
-        : theme.muted(item.title);
-      const subtitle = item.subtitle ? ` ${theme.muted(dim(`(${item.subtitle})`))}` : '';
-
-      stdout.write(`${pointer}${title}${subtitle}\n`);
-    }
-
-    stdout.write(`${theme.muted(dim('  [↑/↓ to navigate, Enter to select, Esc to cancel]'))}\n`);
-  };
-
-  const cleanup = () => {
-    // Erase the rendered options
-    const totalLines = items.length + 2; // prompt + items + help line
-    cursor.up(totalLines);
-    for (let i = 0; i < totalLines; i++) {
+  const clearRendered = () => {
+    if (renderedLines <= 0) return;
+    cursor.up(renderedLines);
+    for (let i = 0; i < renderedLines; i++) {
       cursor.clearLine();
       cursor.down(1);
     }
-    cursor.up(totalLines);
+    cursor.up(renderedLines);
+  };
+
+  const render = () => {
+    clearRendered();
+
+    const maxVisible = Math.max(5, Math.min(12, (stdout.rows || 24) - 6));
+    const { start, end } = computeSelectorWindow(selectedIndex, items.length, maxVisible);
+    const out: string[] = [];
+
+    const countBadge =
+      items.length > maxVisible ? ` ${theme.muted(dim(`[${start + 1}-${end}/${items.length}]`))}` : '';
+    out.push(`${theme.primary(theme.symbol)} ${bold(theme.heading(message))}${countBadge}`);
+
+    for (let i = start; i < end; i++) {
+      const item = items[i];
+      const isSelected = i === selectedIndex;
+      const pointer = isSelected ? theme.primary('❯ ') : '  ';
+      const title = isSelected ? bold(theme.text(item.title)) : theme.muted(item.title);
+      const subtitle = item.subtitle ? ` ${theme.muted(dim(`(${item.subtitle})`))}` : '';
+      out.push(`${pointer}${title}${subtitle}`);
+    }
+
+    out.push(`${theme.muted(dim('  [↑/↓ to navigate, Enter to select, Esc to cancel]'))}`);
+    stdout.write(out.join('\n') + '\n');
+    renderedLines = out.length;
+  };
+
+  const cleanup = () => {
+    clearRendered();
     cursor.show();
     if (stdin.isTTY) {
       stdin.setRawMode(wasRaw ?? false);
@@ -69,11 +94,15 @@ export async function promptSelect<T>(
 
       if (key.name === 'up') {
         selectedIndex = (selectedIndex - 1 + items.length) % items.length;
-        cursor.up(items.length + 2);
         render();
       } else if (key.name === 'down') {
         selectedIndex = (selectedIndex + 1) % items.length;
-        cursor.up(items.length + 2);
+        render();
+      } else if (key.name === 'pageup') {
+        selectedIndex = Math.max(0, selectedIndex - 8);
+        render();
+      } else if (key.name === 'pagedown') {
+        selectedIndex = Math.min(items.length - 1, selectedIndex + 8);
         render();
       } else if (key.name === 'return') {
         cleanup();
@@ -89,4 +118,3 @@ export async function promptSelect<T>(
     stdin.on('keypress', onKeypress);
   });
 }
-

@@ -23,6 +23,7 @@ const SCOPES = [
   'user-read-currently-playing',
   'streaming',
   'playlist-read-private',
+  'playlist-read-collaborative',
   'user-library-read',
 ];
 

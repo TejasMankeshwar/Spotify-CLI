@@ -6,6 +6,7 @@ import { renderProgressBar, renderVolumeBar } from '../src/ui/progress.ts';
 import { stripAnsi } from '../src/ui/ansi.ts';
 import { renderBanner, applyGradient, DEFAULT_GRADIENT_STOPS } from '../src/ui/banner.ts';
 import { formatLiveActionFooter } from '../src/ui/spinner.ts';
+import { computeSelectorWindow, promptSelect } from '../src/ui/selector.ts';
 import type { TrackInfo } from '../src/spotify/types.ts';
 
 const mockTrack: TrackInfo = {
@@ -113,4 +114,41 @@ test('formatLiveActionFooter renders spinner + elapsed time when busy and idle h
 
   const err = stripAnsi(formatLiveActionFooter({ label: 'No next track', startedAt: Date.now(), tone: 'err' }, 0, 'idle'));
   assert.ok(err.includes('✖') && err.includes('No next track'));
+});
+
+test('computeSelectorWindow scrolls long playlist menus cleanly within terminal height', () => {
+  assert.deepEqual(computeSelectorWindow(0, 25, 10), { start: 0, end: 10 });
+  assert.deepEqual(computeSelectorWindow(12, 25, 10), { start: 7, end: 17 });
+  assert.deepEqual(computeSelectorWindow(24, 25, 10), { start: 15, end: 25 });
+  assert.deepEqual(computeSelectorWindow(2, 4, 10), { start: 0, end: 4 });
+});
+
+test('promptSelect resumes paused stdin so REPL raw-mode menus never prematurely exit Node', async () => {
+  const stdin = process.stdin;
+  const origResume = stdin.resume;
+  const origSetRaw = stdin.setRawMode;
+  let resumed = false;
+
+  stdin.pause();
+  stdin.resume = function (...args: any[]) {
+    resumed = true;
+    return origResume.apply(this, args as any);
+  };
+  (stdin as any).setRawMode = () => stdin;
+
+  try {
+    const selPromise = promptSelect('Pick:', [
+      { title: 'First', value: 'first' },
+      { title: 'Second', value: 'second' },
+    ]);
+    stdin.emit('keypress', '', { name: 'down' });
+    stdin.emit('keypress', '\r', { name: 'return' });
+    const chosen = await selPromise;
+    assert.equal(resumed, true);
+    assert.equal(chosen, 'second');
+  } finally {
+    stdin.resume = origResume;
+    (stdin as any).setRawMode = origSetRaw;
+    stdin.pause();
+  }
 });

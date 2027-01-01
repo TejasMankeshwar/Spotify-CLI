@@ -288,6 +288,9 @@ async function resolveStandaloneQueueForContext(
   }));
 
   let queueIndex = 0;
+  if (!currentTrack && loadConfig().isShuffling && queue.length > 1) {
+    queueIndex = Math.floor(Math.random() * queue.length);
+  }
   if (currentTrack) {
     const idx = queue.findIndex(
       (q) =>
@@ -884,4 +887,20 @@ export async function shutdownCliSession(): Promise<{ stoppedStandalone: boolean
   });
 
   return shutdownPromise;
+}
+
+/**
+ * Opens and brings the Spotify Desktop App to the foreground, handing off any active
+ * CLI playback session cleanly so the current song, position, and volume sync over.
+ */
+export async function openSpotifyApp(): Promise<{
+  opened: boolean;
+  handedOff: boolean;
+  track?: TrackInfo | null;
+}> {
+  await applescript.launchSpotify(false);
+  await applescript.waitForSpotifyAppleScriptReady(6000);
+  const handedOff = await syncIfSpotifyAppOpen(true);
+  const track = await applescript.getTrackInfo({ skipSessionSave: false });
+  return { opened: true, handedOff, track };
 }
